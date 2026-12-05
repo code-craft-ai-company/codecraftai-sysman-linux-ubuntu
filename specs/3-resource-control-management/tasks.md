@@ -78,7 +78,7 @@ on the wave-5.3 branch.
   `memory.current` / `io.stat` parsed end-to-end.
 - [x] `test_writes_elevate` — `elevated=True` reaches the runner
   for writes when configured.
-- [x] `test_reads_never_elevate` — reads always run with
+- [x] `test_read_verbs_never_elevate` — reads always run with
   `elevated=False`.
 - [x] `test_failed_command_surfaces_stderr` — non-zero exit
   surfaces stderr / exit_code on FAILED.

@@ -107,7 +107,7 @@ items (`[ ]`) identify remaining work.
 - [x] 39. `test_get_volume_info_parses_output`
 - [x] 40. `test_get_disk_info_parses_output`
 - [x] 41. `test_writes_elevate`
-- [x] 42. `test_reads_never_elevate`
+- [x] 42. `test_read_verbs_never_elevate`
 - [x] 43. `test_failed_command_surfaces_stderr`
 - [x] 44. Module-level parser helpers (`_split_volume_id`,
   `_parse_lvm_size`, `_vg_present_in_output`, `_pv_in_vg`,

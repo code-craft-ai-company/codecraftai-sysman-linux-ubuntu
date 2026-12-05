@@ -655,10 +655,9 @@ def test_writes_elevate_per_config():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Read verbs (and idempotency probes) never pass
-        ``elevated=True`` regardless of config.
+        Read verbs never pass ``elevated=True`` regardless of config.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=1, stdout="", stderr=""),
@@ -674,6 +673,42 @@ def test_reads_never_elevate():
 
     for call in runner.calls:
         testbase.assert_equal(call["elevated"], False)
+    return
+
+
+def test_write_probes_run_with_the_write_elevation():
+    """
+        The ``cryptsetup isLuks`` guard of enable_encryption and the
+        ``cryptsetup status`` check of unlock_volume feed a write, so
+        they run with the write's elevation (the device node is
+        root-only); without elevation configured they stay unelevated.
+    """
+    for elevated in (True, False):
+        runner = _MockCommandRunner(
+            default_result=RunResult(exit_code=0, stdout="", stderr=""),
+        )
+        _seed_isluks(runner=runner, device=_DEVICE, is_luks=True)
+        _seed_status_inactive(runner=runner, name=_NAME)
+        manager = UbuntuEncryptionManager(
+            runner=runner,
+            config=UbuntuEncryptionManagerConfig(elevated=elevated),
+        )
+
+        manager.enable_encryption(
+            volume=_DEVICE, spec=UbuntuEncryptionSpec(passphrase="hunter2"),
+        )
+        manager.unlock_volume(volume=_DEVICE, passphrase="hunter2")
+
+        probe_calls = [
+            c for c in runner.calls
+            if c["args"] in (
+                ["cryptsetup", "isLuks", _DEVICE],
+                ["cryptsetup", "status", _NAME],
+            )
+        ]
+        testbase.assert_equal(len(probe_calls), 2)
+        for call in probe_calls:
+            testbase.assert_equal(call["elevated"], elevated)
     return
 
 
@@ -773,4 +808,98 @@ def test_parse_lsblk_filters_crypto_luks_only():
     testbase.assert_equal(rows[0]["name"], "sda3")
     testbase.assert_equal(rows[0]["active_mapping"], "data")
     testbase.assert_equal(rows[0]["mount_point"], "/data")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: a failed isLuks probe is not "not LUKS" (MYT-186)
+# ----------------------------------------------------------------------
+
+
+def test_enable_encryption_does_not_format_when_probe_cannot_open_device():
+    """
+        When ``cryptsetup isLuks`` cannot open the device (no
+        permission) the answer is unknown: enable_encryption reports
+        FAILED and never dispatches ``luksFormat``.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("cryptsetup", "isLuks", _DEVICE)] = RunResult(
+        exit_code=4,
+        stdout="",
+        stderr="Device {} does not exist or access denied.".format(_DEVICE),
+    )
+    manager = UbuntuEncryptionManager(
+        runner=runner,
+        config=UbuntuEncryptionManagerConfig(elevated=True),
+    )
+    spec = UbuntuEncryptionSpec(passphrase="hunter2")
+
+    result = manager.enable_encryption(volume=_DEVICE, spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuEncryptionActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "luks_probe_failed")
+    testbase.assert_equal(
+        result.command, ["cryptsetup", "isLuks", _DEVICE],
+    )
+    format_calls = [
+        c for c in runner.calls if "luksFormat" in c["args"]
+    ]
+    testbase.assert_equal(format_calls, [])
+    return
+
+
+def test_disable_encryption_fails_when_probe_cannot_open_device():
+    """
+        disable_encryption does not report SKIPPED "not encrypted"
+        when the probe could not be evaluated.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("cryptsetup", "isLuks", _DEVICE)] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="Device {} does not exist or access denied.".format(_DEVICE),
+    )
+    manager = UbuntuEncryptionManager(
+        runner=runner,
+        config=UbuntuEncryptionManagerConfig(
+            elevated=True, allow_destructive=True,
+        ),
+    )
+
+    result = manager.disable_encryption(volume=_DEVICE)
+
+    testbase.assert_equal(result.status, UbuntuEncryptionActionStatus.FAILED)
+    erase_calls = [c for c in runner.calls if "erase" in c["args"]]
+    testbase.assert_equal(erase_calls, [])
+    return
+
+
+def test_enable_encryption_formats_when_probe_is_silent_about_luks():
+    """
+        A non-zero isLuks exit with no diagnostic is cryptsetup's
+        answer "not a LUKS device": the format is dispatched.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("cryptsetup", "isLuks", _DEVICE)] = RunResult(
+        exit_code=1, stdout="", stderr="",
+    )
+    manager = UbuntuEncryptionManager(
+        runner=runner,
+        config=UbuntuEncryptionManagerConfig(elevated=True),
+    )
+    spec = UbuntuEncryptionSpec(passphrase="hunter2")
+
+    result = manager.enable_encryption(volume=_DEVICE, spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuEncryptionActionStatus.SUCCESS)
+    format_calls = [
+        c for c in runner.calls if "luksFormat" in c["args"]
+    ]
+    testbase.assert_equal(len(format_calls), 1)
     return

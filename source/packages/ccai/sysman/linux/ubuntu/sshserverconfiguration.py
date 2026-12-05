@@ -85,9 +85,12 @@
         ``add_match_block``, ``remove_match_block``,
         ``add_authorized_key``, ``remove_authorized_key``,
         ``reload_sshd``, ``test_sshd_config``) honour
-        ``config.elevated``.  Reads (``get_sshd_setting``,
+        ``config.elevated``.  Read verbs (``get_sshd_setting``,
         ``list_sshd_settings``, ``list_match_blocks``,
-        ``list_authorized_keys``) never elevate.
+        ``list_authorized_keys``) never elevate.  The ``cat`` a write
+        verb runs before rewriting a file feeds the write and runs
+        with its elevation (another user's ``authorized_keys`` is
+        unreadable to a non-root operator).
 """
 
 import base64
@@ -104,6 +107,8 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.writesafety import read_failure_means_missing
+
 
 # ----------------------------------------------------------------------
 # Module-level constants
@@ -113,6 +118,13 @@ _CAT = "cat"
 _TEE = "tee"
 _SSHD = "sshd"
 _SYSTEMCTL = "systemctl"
+_GETENT = "getent"
+_INSTALL = "install"
+_CHOWN = "chown"
+
+_READ_FAILED_MESSAGE = (
+    "could not read the current file content; nothing was written"
+)
 
 _DEFAULT_SSHD_CONFIG_PATH = "/etc/ssh/sshd_config"
 _DEFAULT_AUTHORIZED_KEYS_TEMPLATE = "/home/{user}/.ssh/authorized_keys"
@@ -401,19 +413,24 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
         path = self._typed_config().sshd_config_path
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=keyword,
+                path=path,
+                user=None,
+            )
+            return failed
+
+        # Line-wise edit: only the lines of ``keyword`` change.  The
+        # file is never re-rendered from a keyword-keyed dict, which
+        # would collapse repeated directives and drop every comment.
         existing_content = "" if existing is None else existing
-        top_settings, match_blocks = _parse_sshd_config(
+        new_content = _set_top_setting_text(
             content=existing_content,
-        )
-        new_top_settings = _set_top_setting(
-            top_settings=top_settings,
             keyword=keyword,
             value=value,
-        )
-        new_content = _render_sshd_config(
-            top_settings=new_top_settings,
-            match_blocks=match_blocks,
         )
 
         if existing is not None and existing == new_content:
@@ -467,7 +484,16 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
         path = self._typed_config().sshd_config_path
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=keyword,
+                path=path,
+                user=None,
+            )
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuSshActionStatus.SKIPPED,
@@ -478,14 +504,9 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
             )
             return skipped
 
-        top_settings, match_blocks = _parse_sshd_config(content=existing)
-        new_top_settings = _remove_top_setting(
-            top_settings=top_settings,
+        new_content = _remove_top_setting_text(
+            content=existing,
             keyword=keyword,
-        )
-        new_content = _render_sshd_config(
-            top_settings=new_top_settings,
-            match_blocks=match_blocks,
         )
 
         if new_content == existing:
@@ -543,21 +564,23 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
         path = self._typed_config().sshd_config_path
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
-        existing_content = "" if existing is None else existing
-        top_settings, match_blocks = _parse_sshd_config(
-            content=existing_content,
-        )
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=None,
+                path=path,
+                user=None,
+            )
+            failed.detail = "match:{}".format(criteria)
+            return failed
 
+        existing_content = "" if existing is None else existing
         normalized_settings = dict(settings)
-        new_blocks = _upsert_match_block(
-            match_blocks=match_blocks,
+        new_content = _upsert_match_block_text(
+            content=existing_content,
             criteria=criteria,
             settings=normalized_settings,
-        )
-        new_content = _render_sshd_config(
-            top_settings=top_settings,
-            match_blocks=new_blocks,
         )
 
         if existing is not None and existing == new_content:
@@ -615,7 +638,17 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
         path = self._typed_config().sshd_config_path
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=None,
+                path=path,
+                user=None,
+            )
+            failed.detail = "match:{}".format(criteria)
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuSshActionStatus.SKIPPED,
@@ -627,13 +660,12 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
             skipped.detail = "match:{}".format(criteria)
             return skipped
 
-        top_settings, match_blocks = _parse_sshd_config(content=existing)
-        new_blocks = _remove_match_block(
-            match_blocks=match_blocks,
+        new_content = _remove_match_block_text(
+            content=existing,
             criteria=criteria,
         )
 
-        if len(new_blocks) == len(match_blocks):
+        if new_content == existing:
             skipped = self._build_result(
                 status=UbuntuSshActionStatus.SKIPPED,
                 keyword=None,
@@ -643,11 +675,6 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
             )
             skipped.detail = "match:{}".format(criteria)
             return skipped
-
-        new_content = _render_sshd_config(
-            top_settings=top_settings,
-            match_blocks=new_blocks,
-        )
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -789,7 +816,19 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
             failed.user = user
             return failed
 
-        existing = self._read_file(path=path)
+        # A failed read is not an empty file: writing the single new
+        # key over a file that could not be read would revoke every
+        # other key of the user.
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=None,
+                path=path,
+                user=user,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         existing_keys = _parse_authorized_keys(content=existing_content)
         for existing_entry in existing_keys:
@@ -818,6 +857,37 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
             dry.user = user
             return dry
 
+        # A brand-new file under the user's home needs ``~/.ssh`` to
+        # exist (0700, owned by the user) before the write, and must
+        # not stay owned by root afterwards.
+        account: Optional[tuple] = None
+        if existing is None:
+            account = self._lookup_account(user=user)
+            if account is not None:
+                ssh_dir = "{}/.ssh".format(account[2].rstrip("/"))
+                if path != "{}/authorized_keys".format(ssh_dir):
+                    account = None
+
+        if account is not None:
+            mkdir_command = [
+                _INSTALL, "-d", "-m", "0700",
+                "-o", account[0], "-g", account[1],
+                "{}/.ssh".format(account[2].rstrip("/")),
+            ]
+            mkdir_result = self._runner.run(
+                list(mkdir_command),
+                elevated=self._config.elevated,
+            )
+            if mkdir_result.exit_code != 0:
+                failed = self._wrap_runner_result(
+                    run_result=mkdir_result,
+                    command=mkdir_command,
+                    keyword=None,
+                    path=path,
+                    user=user,
+                )
+                return failed
+
         # TODO: per-user authorized_keys writes for the calling user
         # do not strictly require elevation — a follow-up will detect
         # ``user == current_user`` and skip elevation.  Honour the
@@ -834,6 +904,24 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
             path=path,
             user=user,
         )
+
+        if account is not None and run_result.exit_code == 0:
+            chown_command = [
+                _CHOWN, "{}:{}".format(account[0], account[1]), path,
+            ]
+            chown_result = self._runner.run(
+                list(chown_command),
+                elevated=self._config.elevated,
+            )
+            if chown_result.exit_code != 0:
+                failed = self._wrap_runner_result(
+                    run_result=chown_result,
+                    command=chown_command,
+                    keyword=None,
+                    path=path,
+                    user=user,
+                )
+                return failed
         return rtnval
 
     def remove_authorized_key(
@@ -858,7 +946,18 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
         path = self._authorized_keys_path(user=user)
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        # A failed read must not be reported as "nothing to remove":
+        # the key that was to be revoked would keep working.
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=None,
+                path=path,
+                user=user,
+            )
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuSshActionStatus.SKIPPED,
@@ -927,12 +1026,60 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
         """
             Render the ``authorized_keys`` path for a user.
 
+            With the default template the user's real home directory
+            is looked up with ``getent passwd`` (``root`` and service
+            accounts do not live under ``/home``); when the lookup
+            yields nothing, or the caller configured a template of its
+            own, the template is used as it is.
+
             :param user: The username.
 
             :returns: The absolute path.
         """
         template = self._typed_config().authorized_keys_path_template
+        if template == _DEFAULT_AUTHORIZED_KEYS_TEMPLATE:
+            account = self._lookup_account(user=user)
+            if account is not None:
+                rtnval = "{}/.ssh/authorized_keys".format(
+                    account[2].rstrip("/"),
+                )
+                return rtnval
+
         rtnval = template.format(user=user)
+        return rtnval
+
+    def _lookup_account(self, *, user: str) -> Optional[tuple]:
+        """
+            Look a user up with ``getent passwd``.
+
+            :param user: The username.
+
+            :returns: ``(uid, gid, home)`` as strings, or ``None`` when
+                      the account cannot be resolved.
+        """
+        command = [_GETENT, "passwd", user]
+        run_result = self._runner.run(list(command), elevated=False)
+        if run_result.exit_code != 0:
+            rtnval: Optional[tuple] = None
+            return rtnval
+
+        for raw_line in run_result.stdout.splitlines():
+            fields = raw_line.strip().split(":")
+            if len(fields) < 7:
+                continue
+            if fields[0] != user:
+                continue
+            uid_text = fields[2]
+            gid_text = fields[3]
+            home = fields[5]
+            if not uid_text.isdigit() or not gid_text.isdigit():
+                continue
+            if not home.startswith("/") or len(home.rstrip("/")) == 0:
+                continue
+            rtnval = (uid_text, gid_text, home)
+            return rtnval
+
+        rtnval = None
         return rtnval
 
     def _read_file(self, *, path: str) -> Optional[str]:
@@ -951,6 +1098,78 @@ class UbuntuSshServerConfigurationManager(BaseFeatureManager):
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _read_for_write(self, *, path: str) -> tuple:
+        """
+            Read the file a write verb is about to rewrite.
+
+            Unlike :meth:`_read_file` this tells a missing file apart
+            from a read that failed for another reason (permission
+            denied, transport failure): only the former may be treated
+            as an empty starting point, because the verb writes the
+            whole file back.
+
+            The read feeds the write, so it runs with the write's
+            elevation (``config.elevated``); read verbs never elevate.
+
+            :param path: The absolute path to read.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is the failed ``RunResult`` when the
+                      current content could not be determined, else
+                      ``None``.
+        """
+        command = [_CAT, path]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
+        return rtnval
+
+    def _build_read_failure(
+        self,
+        *,
+        run_result,
+        keyword: Optional[str],
+        path: str,
+        user: Optional[str],
+    ) -> UbuntuSshActionResult:
+        """
+            Build the ``FAILED`` result for a write verb whose read of
+            the current file content failed.  Nothing is written.
+
+            :param run_result: The failed read's ``RunResult``.
+            :param keyword: ``sshd_config`` keyword targeted, or None.
+            :param path: The file that could not be read.
+            :param user: The authorized-keys user targeted, or None.
+
+            :returns: The :class:`UbuntuSshActionResult`.
+        """
+        if keyword is not None:
+            detail_text = keyword
+        else:
+            detail_text = path
+
+        rtnval = UbuntuSshActionResult(
+            status=UbuntuSshActionStatus.FAILED,
+            detail=detail_text,
+            exit_code=run_result.exit_code,
+            stdout=run_result.stdout,
+            stderr=run_result.stderr,
+            command=[_CAT, path],
+            keyword=keyword,
+            path=path,
+            user=user,
+            message=_READ_FAILED_MESSAGE,
+        )
         return rtnval
 
     def _build_result(
@@ -1040,11 +1259,11 @@ def _parse_sshd_config(*, content: str) -> tuple:
         Parse ``sshd_config`` content into a top-level settings map and
         a list of :class:`UbuntuSshMatchBlock`.
 
-        Comment and blank lines are ignored for the structured map but
-        will be reproduced verbatim by :func:`_render_sshd_config` only
-        for top-level lines that the renderer can identify (the pilot
-        renderer rebuilds the file deterministically — comments are
-        not preserved across mutation).
+        Comment and blank lines are ignored for the structured map.
+        The map is used by the read verbs only: a keyword that repeats
+        (``Port``, ``HostKey`` ...) keeps its last value here, so the
+        write verbs never render the file from it and edit the text
+        line-wise instead (see :func:`_set_top_setting_text`).
 
         :param content: The raw file content.
 
@@ -1087,153 +1306,328 @@ def _parse_sshd_config(*, content: str) -> tuple:
     return rtnval
 
 
-def _render_sshd_config(
-    *,
-    top_settings: dict,
-    match_blocks: list,
-) -> str:
+def _directive_keyword(*, raw: str) -> Optional[str]:
     """
-        Render a ``sshd_config`` file from structured data.
+        Return the keyword of one ``sshd_config`` line, using the same
+        tokenisation as :func:`_parse_sshd_config`.
 
-        Top-level settings come first in dict order, followed by every
-        :class:`UbuntuSshMatchBlock` in list order.  Each ``Match``
-        block's settings are indented four spaces for readability
-        (sshd accepts any indentation, including none).
+        :param raw: The raw line.
 
-        :param top_settings: Top-level keyword/value map.
-        :param match_blocks: Match blocks in declaration order.
-
-        :returns: The rendered file content (terminated with a newline).
+        :returns: The keyword, or ``None`` for a blank or comment line.
     """
-    lines: list = []
-    for keyword, value in top_settings.items():
-        if len(value) == 0:
-            lines.append(keyword)
-        else:
-            lines.append("{} {}".format(keyword, value))
+    stripped = raw.strip()
+    if len(stripped) == 0 or stripped.startswith("#"):
+        rtnval: Optional[str] = None
+        return rtnval
+    rtnval = stripped.split(None, 1)[0]
+    return rtnval
 
-    for block in match_blocks:
-        lines.append("Match {}".format(block.criteria))
-        for keyword, value in block.settings.items():
-            if len(value) == 0:
-                lines.append("    {}".format(keyword))
-            else:
-                lines.append("    {} {}".format(keyword, value))
 
+def _directive_value(*, raw: str) -> str:
+    """
+        Return the value text of one ``sshd_config`` directive line.
+
+        :param raw: The raw (non-comment, non-blank) line.
+
+        :returns: The value following the keyword; ``""`` when the
+                  line carries a keyword only.
+    """
+    tokens = raw.strip().split(None, 1)
+    if len(tokens) < 2:
+        rtnval = ""
+        return rtnval
+    rtnval = tokens[1].strip()
+    return rtnval
+
+
+def _render_directive(*, keyword: str, value: str) -> str:
+    """
+        Render one ``keyword value`` line (the keyword alone when the
+        value is empty).
+
+        :param keyword: The keyword.
+        :param value: The value text.
+
+        :returns: The line, without a trailing newline.
+    """
+    if len(value) == 0:
+        rtnval = keyword
+    else:
+        rtnval = "{} {}".format(keyword, value)
+    return rtnval
+
+
+def _join_config_lines(*, lines: list) -> str:
+    """
+        Join lines into file content terminated with a newline.
+
+        :param lines: The lines, without line terminators.
+
+        :returns: The file content.
+    """
     body = "\n".join(lines)
     if not body.endswith("\n"):
         body = body + "\n"
     return body
 
 
-def _set_top_setting(
+def _top_level_end(*, lines: list) -> int:
+    """
+        Find where the top-level section of an ``sshd_config`` ends.
+
+        :param lines: The file lines.
+
+        :returns: The index of the first ``Match`` line, or
+                  ``len(lines)`` when the file has no ``Match`` block.
+    """
+    rtnval = len(lines)
+    for index, raw in enumerate(lines):
+        keyword = _directive_keyword(raw=raw)
+        if keyword is None:
+            continue
+        if keyword.lower() == _MATCH_KEYWORD.lower():
+            rtnval = index
+            break
+    return rtnval
+
+
+def _set_top_setting_text(
     *,
-    top_settings: dict,
+    content: str,
     keyword: str,
     value: str,
-) -> dict:
+) -> str:
     """
-        Return a new top-settings dict with ``keyword`` set to ``value``.
+        Return ``content`` with the top-level ``keyword`` set to
+        ``value``, editing only the lines of that keyword.
 
-        Existing case is preserved when the keyword is already present;
-        otherwise the supplied case is used.
+        Every other line -- comments, blank lines, other keywords and
+        their repeated occurrences (``Port``, ``HostKey``,
+        ``ListenAddress``, ``AcceptEnv`` ...) -- is kept verbatim.  The
+        first occurrence of ``keyword`` is rewritten in place (its
+        spelling in the file is kept) and further occurrences of the
+        same keyword are dropped, so the keyword ends up with exactly
+        the requested value.  An absent keyword is inserted at the end
+        of the top-level section, ahead of the first ``Match`` block
+        and of the comment lines that introduce it.
 
-        :param top_settings: Existing top-level settings.
-        :param keyword: The keyword to upsert.
+        :param content: The current file content.
+        :param keyword: The keyword to set (matched case-insensitively).
         :param value: The desired value.
 
-        :returns: A new ``dict[str, str]``.
+        :returns: The new content; ``content`` itself when the file
+                  already holds exactly this setting.
     """
+    lines = content.splitlines()
+    end = _top_level_end(lines=lines)
     keyword_lower = keyword.lower()
-    rtnval: dict = {}
-    replaced = False
-    for existing_keyword, existing_value in top_settings.items():
-        if existing_keyword.lower() == keyword_lower:
-            rtnval[existing_keyword] = value
-            replaced = True
+
+    matches: list = []
+    for index in range(end):
+        line_keyword = _directive_keyword(raw=lines[index])
+        if line_keyword is None:
             continue
-        rtnval[existing_keyword] = existing_value
-    if not replaced:
-        rtnval[keyword] = value
+        if line_keyword.lower() == keyword_lower:
+            matches.append(index)
+
+    if len(matches) == 0:
+        # Step back over the blank lines above the insertion point and,
+        # when a ``Match`` block follows, over the comment lines that
+        # introduce that block, so the new directive joins the last
+        # top-level directive.
+        before_match = end < len(lines)
+        insert_at = end
+        while insert_at > 0:
+            previous = lines[insert_at - 1].strip()
+            if len(previous) == 0:
+                insert_at = insert_at - 1
+                continue
+            if before_match and previous.startswith("#"):
+                insert_at = insert_at - 1
+                continue
+            break
+        new_line = _render_directive(keyword=keyword, value=value)
+        inserted = lines[:insert_at] + [new_line] + lines[insert_at:]
+        rtnval = _join_config_lines(lines=inserted)
+        return rtnval
+
+    first = matches[0]
+    if len(matches) == 1 and _directive_value(raw=lines[first]) == value:
+        rtnval = content
+        return rtnval
+
+    existing_keyword = _directive_keyword(raw=lines[first])
+    rewritten: list = []
+    for index, raw in enumerate(lines):
+        if index == first:
+            rewritten.append(
+                _render_directive(keyword=existing_keyword, value=value),
+            )
+            continue
+        if index in matches:
+            continue
+        rewritten.append(raw)
+    rtnval = _join_config_lines(lines=rewritten)
     return rtnval
 
 
-def _remove_top_setting(
-    *,
-    top_settings: dict,
-    keyword: str,
-) -> dict:
+def _remove_top_setting_text(*, content: str, keyword: str) -> str:
     """
-        Return a new top-settings dict with every occurrence of
-        ``keyword`` removed (case-insensitive).
+        Return ``content`` with every top-level occurrence of
+        ``keyword`` removed (case-insensitive); every other line is
+        kept verbatim.
+
+        :param content: The current file content.
+        :param keyword: The keyword to remove.
+
+        :returns: The new content; ``content`` itself when the keyword
+                  is not present at the top level.
     """
+    lines = content.splitlines()
+    end = _top_level_end(lines=lines)
     keyword_lower = keyword.lower()
-    rtnval: dict = {}
-    for existing_keyword, existing_value in top_settings.items():
-        if existing_keyword.lower() == keyword_lower:
-            continue
-        rtnval[existing_keyword] = existing_value
+
+    kept: list = []
+    removed = False
+    for index, raw in enumerate(lines):
+        if index < end:
+            line_keyword = _directive_keyword(raw=raw)
+            if line_keyword is not None:
+                if line_keyword.lower() == keyword_lower:
+                    removed = True
+                    continue
+        kept.append(raw)
+
+    if not removed:
+        rtnval = content
+        return rtnval
+    rtnval = _join_config_lines(lines=kept)
     return rtnval
 
 
-def _upsert_match_block(
+def _find_match_block(*, lines: list, criteria: str) -> Optional[tuple]:
+    """
+        Locate the first ``Match`` block with the given criteria.
+
+        A block runs from its ``Match`` line to the next ``Match`` line
+        or the end of the file.  Comment and blank lines that trail the
+        block's last directive are not counted as part of it.
+
+        :param lines: The file lines.
+        :param criteria: Criteria string (whitespace-collapsed
+                         comparison).
+
+        :returns: ``(start, body_end)`` -- the index of the ``Match``
+                  line and the index one past the block's last
+                  directive line -- or ``None`` when no block matches.
+    """
+    target_norm = _collapse_whitespace(text=criteria)
+    start: Optional[int] = None
+    body_end = 0
+
+    for index, raw in enumerate(lines):
+        keyword = _directive_keyword(raw=raw)
+        if keyword is None:
+            continue
+        if keyword.lower() == _MATCH_KEYWORD.lower():
+            if start is not None:
+                break
+            block_norm = _collapse_whitespace(
+                text=_directive_value(raw=raw),
+            )
+            if block_norm == target_norm:
+                start = index
+                body_end = index + 1
+            continue
+        if start is not None:
+            body_end = index + 1
+
+    if start is None:
+        rtnval: Optional[tuple] = None
+        return rtnval
+    rtnval = (start, body_end)
+    return rtnval
+
+
+def _upsert_match_block_text(
     *,
-    match_blocks: list,
+    content: str,
     criteria: str,
     settings: dict,
-) -> list:
+) -> str:
     """
-        Return a new list of match blocks with the given criteria's
-        settings replaced (or the block inserted at the end when
-        absent).
+        Return ``content`` with the ``Match <criteria>`` block holding
+        exactly ``settings``.  An existing block has its directives
+        replaced in place; an absent block is appended at the end of
+        the file.  Lines outside the block are kept verbatim.
 
-        Criteria match is exact after collapsing internal whitespace.
-
-        :param match_blocks: Existing blocks.
+        :param content: The current file content.
         :param criteria: Criteria string identifying the block.
-        :param settings: Desired settings dict.
+        :param settings: Desired ``dict[str, str]`` of the block.
 
-        :returns: The updated list.
+        :returns: The new content; ``content`` itself when the block
+                  already holds exactly these settings.
     """
-    target_norm = _collapse_whitespace(text=criteria)
-    rtnval: list = []
-    found = False
-    for block in match_blocks:
-        block_norm = _collapse_whitespace(text=block.criteria)
-        if block_norm == target_norm:
-            replacement = UbuntuSshMatchBlock(
-                criteria=block.criteria,
-                settings=dict(settings),
-            )
-            rtnval.append(replacement)
-            found = True
-            continue
-        rtnval.append(block)
-    if not found:
-        new_block = UbuntuSshMatchBlock(
-            criteria=criteria,
-            settings=dict(settings),
+    lines = content.splitlines()
+    rendered_settings: list = []
+    for keyword, value in settings.items():
+        rendered_settings.append(
+            "    {}".format(_render_directive(keyword=keyword, value=value)),
         )
-        rtnval.append(new_block)
+
+    located = _find_match_block(lines=lines, criteria=criteria)
+    if located is None:
+        appended = list(lines)
+        appended.append("{} {}".format(_MATCH_KEYWORD, criteria))
+        appended.extend(rendered_settings)
+        rtnval = _join_config_lines(lines=appended)
+        return rtnval
+
+    start, body_end = located
+    current: dict = {}
+    directive_count = 0
+    for raw in lines[start + 1:body_end]:
+        keyword = _directive_keyword(raw=raw)
+        if keyword is None:
+            continue
+        current[keyword] = _directive_value(raw=raw)
+        directive_count = directive_count + 1
+
+    if directive_count == len(current) and current == dict(settings):
+        rtnval = content
+        return rtnval
+
+    replaced = lines[:start + 1] + rendered_settings + lines[body_end:]
+    rtnval = _join_config_lines(lines=replaced)
     return rtnval
 
 
-def _remove_match_block(
-    *,
-    match_blocks: list,
-    criteria: str,
-) -> list:
+def _remove_match_block_text(*, content: str, criteria: str) -> str:
     """
-        Return a new list with every block whose criteria matches
-        ``criteria`` removed (whitespace-collapsed comparison).
+        Return ``content`` with every ``Match`` block whose criteria
+        matches ``criteria`` removed (whitespace-collapsed comparison);
+        lines outside those blocks are kept verbatim.
+
+        :param content: The current file content.
+        :param criteria: Criteria string identifying the block.
+
+        :returns: The new content; ``content`` itself when no block
+                  matches.
     """
-    target_norm = _collapse_whitespace(text=criteria)
-    rtnval: list = []
-    for block in match_blocks:
-        block_norm = _collapse_whitespace(text=block.criteria)
-        if block_norm == target_norm:
-            continue
-        rtnval.append(block)
+    lines = content.splitlines()
+    removed = False
+    while True:
+        located = _find_match_block(lines=lines, criteria=criteria)
+        if located is None:
+            break
+        start, body_end = located
+        lines = lines[:start] + lines[body_end:]
+        removed = True
+
+    if not removed:
+        rtnval = content
+        return rtnval
+    rtnval = _join_config_lines(lines=lines)
     return rtnval
 
 

@@ -17,9 +17,11 @@
 
     Elevation policy:
         ``set_parameter``, ``reload_parameters``, and
-        ``remove_persisted_parameter`` honour ``config.elevated``.  Every
-        read (``get_parameter``, ``list_parameters``, idempotency
-        probes) never elevates.
+        ``remove_persisted_parameter`` honour ``config.elevated``.  Read
+        verbs (``get_parameter``, ``list_parameters``) and the
+        ``sysctl`` value probes never elevate.  The ``cat`` of the
+        drop-in a write verb rewrites from feeds the write and runs
+        with its elevation.
 """
 
 import os
@@ -32,6 +34,13 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
+from ccai.sysman.linux.ubuntu.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_for_write,
 )
 
 
@@ -169,6 +178,26 @@ class UbuntuKernelParameterManager(BaseFeatureManager):
     result_class = UbuntuKernelParameterActionResult
     status_class = UbuntuKernelParameterActionStatus
     feature_name = "kernel-parameters"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuKernelParameterManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuKernelParameterManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
 
     # ------------------------------------------------------------------
     # Read verbs
@@ -369,7 +398,15 @@ class UbuntuKernelParameterManager(BaseFeatureManager):
         path = self._dropin_path(basename=basename)
         write_command = ["tee", path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=read_failure, name=name, value=None, path=path,
+            )
+            return failed
         if existing is None or len(existing) == 0:
             skipped = self._build_result(
                 status=UbuntuKernelParameterActionStatus.SKIPPED,
@@ -541,7 +578,17 @@ class UbuntuKernelParameterManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._read_file(path=path)
+        # The whole drop-in is written back, so a read that failed
+        # for any reason other than a missing file stops the verb.
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=read_failure, name=name, value=value, path=path,
+            )
+            return failed
         if existing is None:
             existing_content = ""
         else:
@@ -671,6 +718,41 @@ class UbuntuKernelParameterManager(BaseFeatureManager):
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _build_read_failure(
+        self,
+        *,
+        read_failure,
+        name: Optional[str],
+        value: Optional[str],
+        path: str,
+    ) -> UbuntuKernelParameterActionResult:
+        """
+            Build the ``FAILED`` result of a persistence verb whose
+            read of the current drop-in content failed.  Nothing is
+            written.
+
+            :param read_failure: The failed read's ``RunResult``.
+            :param name: The parameter name to echo on the result.
+            :param value: The would-be applied value.
+            :param path: The drop-in that could not be read.
+
+            :returns: The :class:`UbuntuKernelParameterActionResult`.
+        """
+        rtnval = UbuntuKernelParameterActionResult(
+            status=UbuntuKernelParameterActionStatus.FAILED,
+            detail=name,
+            exit_code=read_failure.exit_code,
+            stdout=read_failure.stdout,
+            stderr=read_failure.stderr,
+            command=["cat", path],
+            name=name,
+            value=value,
+            persistent=True,
+            source=path,
+            message=READ_FAILED_MESSAGE,
+        )
         return rtnval
 
     def _build_result(

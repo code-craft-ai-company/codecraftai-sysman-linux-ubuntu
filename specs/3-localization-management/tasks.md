@@ -91,7 +91,7 @@ Covers Requirement 1, 4, 7 and the contract's naming clause.
 - [x] `test_set_timezone_skipped_when_match`
 - [x] `test_set_timezone_dry_run_short_circuits`
 - [x] `test_writes_elevate_per_policy`
-- [x] `test_reads_never_elevate`
+- [x] `test_read_verbs_never_elevate`
 - [x] `test_failed_command_surfaces_stderr`
 - [x] `test_get_locale_raises_on_localectl_failure`
 

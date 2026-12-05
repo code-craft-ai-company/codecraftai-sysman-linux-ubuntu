@@ -210,7 +210,7 @@ flag; this is deferred and not enabled by default.
 | get_dns_servers | `resolvectl dns` |
 | get_hostname | `hostnamectl --static` |
 
-All writes pass `elevated=True` when the config enables it.  Reads never elevate.
+All writes pass `elevated=True` when the config enables it.  Read verbs never elevate.
 
 ---
 

@@ -111,10 +111,12 @@ implementation in `codecraftai-sysman-linux-ubuntu`.
   - _Requirements: 7_
 
 - [ ] 19. Implement `get_quota_status(mountpoint)`:
-  - Dispatch `quotaon -p <mountpoint>` without elevation
-  - Parse "user/group quota on /mnt is on/off" lines
+  - Dispatch `quotaon -pug <mountpoint>` without elevation (the
+    write's elevation for the enable / disable probe)
+  - Parse "user/group quota on /mnt is on/off" lines; the exit
+    status is not an error (quotaon exits non-zero when quotas are on)
   - Best-effort `findmnt` for `filesystem_type`
-  - Non-zero `quotaon -p` raises `UbuntuQuotaQueryError`
+  - No user / group state line printed raises `UbuntuQuotaQueryError`
   - _Requirements: 8_
 
 ## Parsers
@@ -160,12 +162,12 @@ implementation in `codecraftai-sysman-linux-ubuntu`.
 
 - [ ] 33. Test `list_quotas` parses `repquota -ug` output
 
-- [ ] 34. Test `get_quota_status` parses `quotaon -p` output
+- [ ] 34. Test `get_quota_status` parses `quotaon -pug` output
 
 - [ ] 35. Test writes pass `elevated=True` when
   `config.elevated=True`
 
-- [ ] 36. Test reads never elevate
+- [ ] 36. Test read verbs never elevate
 
 - [ ] 37. Test failed `quotacheck` surfaces stderr on the
   result

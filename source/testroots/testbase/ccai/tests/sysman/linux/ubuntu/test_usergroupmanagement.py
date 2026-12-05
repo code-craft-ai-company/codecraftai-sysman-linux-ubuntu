@@ -815,7 +815,7 @@ def test_dry_run_short_circuits_create_user():
 
 def test_reads_never_pass_elevated_even_when_configured():
     """
-        Reads must never elevate, even when the manager is configured
+        Read verbs never elevate, even when the manager is configured
         with ``elevated=True``.
     """
     runner = _MockCommandRunner()
@@ -858,6 +858,36 @@ def test_reads_never_pass_elevated_even_when_configured():
     return
 
 
+def test_lock_probe_runs_with_the_write_elevation():
+    """
+        The ``passwd -S`` probe of lock_account / unlock_account feeds
+        the write, so it runs with the write's elevation (``passwd -S``
+        on another user's account needs root); without elevation
+        configured it stays unelevated.
+    """
+    for elevated in (True, False):
+        runner = _MockCommandRunner()
+        runner.results[("passwd", "-S", "alice")] = _passwd_status(
+            locked=False,
+        )
+        manager = UbuntuUserGroupManager(
+            runner=runner,
+            config=UbuntuUserGroupManagerConfig(elevated=elevated),
+        )
+
+        manager.lock_account(user="alice")
+        manager.unlock_account(user="alice")
+
+        probe_calls = [
+            c for c in runner.calls
+            if c["args"] == ["passwd", "-S", "alice"]
+        ]
+        testbase.assert_equal(len(probe_calls), 2)
+        for call in probe_calls:
+            testbase.assert_equal(call["elevated"], elevated)
+    return
+
+
 def test_failed_command_surfaces_stderr_and_exit_code():
     """
         A non-zero ``useradd`` exit maps to FAILED with the captured
@@ -881,4 +911,44 @@ def test_failed_command_surfaces_stderr_and_exit_code():
     testbase.assert_equal(
         result.command, ["useradd", "-m", "-s", "/bin/bash", "alice"],
     )
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: a failed lock probe is not "not locked" (MYT-189)
+# ----------------------------------------------------------------------
+
+
+def test_unlock_account_dispatches_when_lock_probe_fails():
+    """
+        ``passwd -S`` fails for an operator who may not view the
+        account.  unlock_account then dispatches ``passwd -u`` instead
+        of reporting SKIPPED.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("passwd", "-S", "alice")] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr=(
+            "passwd: You may not view or modify password "
+            "information for alice."
+        ),
+    )
+
+    manager = UbuntuUserGroupManager(
+        runner=runner,
+        config=UbuntuUserGroupManagerConfig(elevated=True),
+    )
+    result = manager.unlock_account(user="alice")
+
+    testbase.assert_equal(
+        result.status, UbuntuUserGroupActionStatus.SUCCESS,
+    )
+    unlock_calls = [
+        c for c in runner.calls if c["args"] == ["passwd", "-u", "alice"]
+    ]
+    testbase.assert_equal(len(unlock_calls), 1)
+    testbase.assert_equal(unlock_calls[0]["elevated"], True)
     return

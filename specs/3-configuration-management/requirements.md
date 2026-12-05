@@ -273,5 +273,7 @@ with root privileges, so that writes under `/etc/` succeed.
 
 1. WHEN `elevated=True` THE SYSTEM SHALL pass `elevated=True` to the runner and
    file operator for every write verb.
-2. WHEN performing reads THE SYSTEM SHALL NOT pass `elevated=True`.
+2. WHEN performing read verbs THE SYSTEM SHALL NOT pass `elevated=True` (read verbs
+   never elevate).  The `cat` a write verb runs before rewriting the file SHALL run with
+   the write's elevation.
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on every path.

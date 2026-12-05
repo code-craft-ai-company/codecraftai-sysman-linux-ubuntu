@@ -111,7 +111,7 @@ Unchecked items (`[ ]`) identify remaining work.
 - [x] 37. `test_search_events_invokes_ausearch_with_query`
 - [x] 38. `test_search_events_parses_record_stream`
 - [x] 39. `test_writes_elevate`
-- [x] 40. `test_reads_never_elevate`
+- [x] 40. `test_read_verbs_never_elevate`
 - [x] 41. `test_failed_command_surfaces_stderr`
 - [x] 42. `test_render_auditctl_args_structured`
 - [x] 43. `test_render_auditctl_args_raw_appends_key`

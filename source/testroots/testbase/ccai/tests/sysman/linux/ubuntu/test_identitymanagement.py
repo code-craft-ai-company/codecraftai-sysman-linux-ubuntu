@@ -164,8 +164,10 @@ def test_join_realm_invokes_realm_join():
 
 def test_join_realm_emits_optional_placement_flags():
     """
-        join_realm emits ``--computer-name`` / ``--computer-ou`` /
-        ``--server`` for placement overrides.
+        join_realm emits ``--computer-name`` / ``--computer-ou`` for
+        placement overrides and passes a pinned domain controller as
+        the positional realm argument (``realm join`` has no
+        ``--server`` option).
     """
     runner = _MockCommandRunner()
     runner.results[("realm", "list")] = _realm_list_empty()
@@ -197,10 +199,41 @@ def test_join_realm_emits_optional_placement_flags():
             "--user=admin",
             "--computer-name=ubuntu-host",
             "--computer-ou=OU=Servers,DC=ad,DC=example,DC=com",
-            "--server=dc1.ad.example.com",
-            "ad.example.com",
+            "dc1.ad.example.com",
         ],
     )
+    return
+
+
+def test_join_realm_never_passes_a_server_option():
+    """
+        realm(8) has no ``--server`` option: with a domain controller
+        set, the DC host is the only positional argument and the
+        joined-state check still asks for ``spec.realm``.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("realm", "list")] = _realm_list_empty()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    manager = UbuntuIdentityManager(
+        runner=runner,
+        config=UbuntuIdentityManagerConfig(elevated=True),
+    )
+    spec = UbuntuRealmJoinSpec(
+        realm="ad.example.com",
+        admin_user="admin",
+        admin_password="pw",
+        domain_controller="dc1.ad.example.com",
+    )
+
+    result = manager.join_realm(spec=spec)
+
+    join_calls = [
+        c["args"] for c in runner.calls if c["args"][:2] == ["realm", "join"]
+    ]
+    testbase.assert_equal(
+        join_calls, [["realm", "join", "--user=admin", "dc1.ad.example.com"]],
+    )
+    testbase.assert_equal(result.realm, "ad.example.com")
     return
 
 
@@ -592,7 +625,7 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Read verbs never elevate, even when ``elevated=True`` in the
         config.

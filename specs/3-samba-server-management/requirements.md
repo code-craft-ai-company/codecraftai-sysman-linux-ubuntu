@@ -252,9 +252,12 @@ standard Ubuntu hosts where the process does not run as root.
    every write verb (`add_share`, `remove_share`,
    `set_share_permissions`, `reload_config`, `add_samba_user`,
    `remove_samba_user`) and any chained `smbcontrol` dispatches.
-2. WHEN performing reads (`list_shares`, `get_share`,
+2. WHEN performing read verbs (`list_shares`, `get_share`,
    `list_samba_users`) THE SYSTEM SHALL pass `elevated=False`
-   regardless of the config.
+   regardless of the config (read verbs never elevate).  The
+   `cat smb.conf` read and the `pdbedit -L` probe a write verb runs
+   before writing SHALL run with the write's elevation (the passdb is
+   root-only).
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on
    every path.
 

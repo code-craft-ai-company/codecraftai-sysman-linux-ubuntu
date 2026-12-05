@@ -827,11 +827,10 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Read verbs (``list_shares``, ``get_share``,
-        ``list_samba_users``) and the ``cat`` / ``pdbedit -L``
-        probes used inside write paths never pass ``elevated=True``.
+        ``list_samba_users``) never pass ``elevated=True``.
     """
     runner = _MockCommandRunner()
     runner.default_result = _ok()
@@ -864,6 +863,35 @@ def test_reads_never_elevate():
             testbase.assert_equal(call["elevated"], False)
         if call["args"] == ["pdbedit", "-L", "-v"]:
             testbase.assert_equal(call["elevated"], False)
+    return
+
+
+def test_write_probes_run_with_the_write_elevation():
+    """
+        The ``cat smb.conf`` read of add_share and the ``pdbedit -L``
+        probes of add_samba_user / remove_samba_user feed the write, so
+        they run with the write's elevation (the passdb is root-only);
+        without elevation configured they stay unelevated.
+    """
+    for elevated in (True, False):
+        runner = _MockCommandRunner()
+        runner.default_result = _ok()
+        _seed_cat(runner, path=_SMB_CONF_PATH, body="")
+        _seed_pdbedit_short(runner, stdout="alice:1000:\n")
+        config = UbuntuSambaManagerConfig(elevated=elevated)
+        manager = UbuntuSambaServerManager(runner=runner, config=config)
+
+        manager.add_share(spec=_make_spec(name="public"))
+        manager.add_samba_user(name="bob", password="pw")
+        manager.remove_samba_user(name="alice")
+
+        probe_calls = [
+            c for c in runner.calls
+            if c["args"] in (["cat", _SMB_CONF_PATH], ["pdbedit", "-L"])
+        ]
+        testbase.assert_equal(len(probe_calls), 3)
+        for call in probe_calls:
+            testbase.assert_equal(call["elevated"], elevated)
     return
 
 
@@ -1063,4 +1091,93 @@ def test_user_info_dataclass_shape():
     )
     testbase.assert_equal(info.username, "alice")
     testbase.assert_equal(info.enabled, True)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: failed probes / reads and value validation
+# (MYT-627, MYT-188, MYT-246)
+# ----------------------------------------------------------------------
+
+
+def test_remove_samba_user_fails_when_probe_cannot_be_evaluated():
+    """
+        When ``pdbedit -L`` fails (the passdb is root-only) the user
+        is not reported as absent: the verb is FAILED, not SKIPPED.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok()
+    runner.results[("pdbedit", "-L")] = _fail(
+        stderr="pdbedit: unable to open passdb database", exit_code=1,
+    )
+
+    config = UbuntuSambaManagerConfig(elevated=True)
+    manager = UbuntuSambaServerManager(runner=runner, config=config)
+
+    result = manager.remove_samba_user(name="alice")
+
+    testbase.assert_equal(result.status, UbuntuSambaActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["pdbedit", "-L"])
+    testbase.assert_equal(
+        "unable to open passdb" in result.stderr, True,
+    )
+    return
+
+
+def test_add_share_fails_when_smb_conf_cannot_be_read():
+    """
+        A failed read of smb.conf (other than a missing file) stops
+        add_share before the file is replaced by a single share.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok()
+    runner.results[("cat", _SMB_CONF_PATH)] = _fail(
+        stderr="cat: Input/output error", exit_code=1,
+    )
+
+    config = UbuntuSambaManagerConfig(elevated=True)
+    manager = UbuntuSambaServerManager(runner=runner, config=config)
+
+    result = manager.add_share(spec=_make_spec(name="public"))
+
+    testbase.assert_equal(result.status, UbuntuSambaActionStatus.FAILED)
+    tee_calls = [
+        call for call in runner.calls if call["args"][0] == "tee"
+    ]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_add_share_rejects_a_description_with_a_line_break():
+    """
+        A comment carrying a line break would add a directive of its
+        own (``root preexec`` runs a command as root on connect).
+    """
+    runner = _MockCommandRunner()
+    config = UbuntuSambaManagerConfig(elevated=True)
+    manager = UbuntuSambaServerManager(runner=runner, config=config)
+
+    spec = _make_spec(
+        name="public",
+        description="Public share\n    root preexec = /tmp/run",
+    )
+    result = manager.add_share(spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuSambaActionStatus.FAILED)
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_add_share_rejects_a_name_that_closes_the_section_header():
+    """
+        ``]`` in a share name would end the section header early.
+    """
+    runner = _MockCommandRunner()
+    config = UbuntuSambaManagerConfig(elevated=True)
+    manager = UbuntuSambaServerManager(runner=runner, config=config)
+
+    result = manager.add_share(spec=_make_spec(name="pub]\n[global"))
+
+    testbase.assert_equal(result.status, UbuntuSambaActionStatus.FAILED)
+    testbase.assert_equal(runner.calls, [])
     return

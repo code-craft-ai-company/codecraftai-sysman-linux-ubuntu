@@ -123,7 +123,7 @@ items (`[ ]`) identify remaining work.
 - [x] 41. `test_unlock_volume_skipped_when_already_unlocked`
 - [x] 42. `test_passphrase_never_appears_in_recorded_argv`
 - [x] 43. `test_writes_elevate_per_config`
-- [x] 44. `test_reads_never_elevate`
+- [x] 44. `test_read_verbs_never_elevate`
 - [x] 45. `test_failed_command_surfaces_stderr`
 - [x] 46. `test_parse_luks_dump_handles_luks2_output`
 - [x] 47. `test_parse_cryptsetup_status_detects_active`

@@ -68,6 +68,7 @@
 """
 
 import os
+import shlex
 
 from dataclasses import dataclass
 from enum import Enum
@@ -79,6 +80,8 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
 
 
 _CAT = "cat"
@@ -275,44 +278,46 @@ def _parse_grub_cfg_menuentries(*, content: str) -> list[UbuntuBootEntryInfo]:
         :returns: The list of :class:`UbuntuBootEntryInfo`, in order.
     """
     rtnval: list[UbuntuBootEntryInfo] = []
-    submenu_stack: list[str] = []
-    pending_submenu: Optional[str] = None
+
+    # Each open submenu is remembered with the brace depth at which it
+    # was opened, so that it is closed by its own ``}`` only and not by
+    # the ``}`` of a ``menuentry`` (or ``function``) nested inside it.
+    submenu_stack: list[tuple[str, int]] = []
+    depth = 0
 
     for raw_line in content.splitlines():
         line = raw_line.strip()
-        if line.startswith("submenu "):
-            title = _extract_quoted_argument(line=line)
-            if title is None:
-                continue
-            pending_submenu = title
-            continue
+
         if line == "}":
-            if len(submenu_stack) > 0:
+            if depth > 0:
+                depth = depth - 1
+            if len(submenu_stack) > 0 and submenu_stack[-1][1] == depth:
                 submenu_stack.pop()
             continue
-        if line.startswith("menuentry "):
+
+        if line.startswith("submenu "):
             title = _extract_quoted_argument(line=line)
-            if title is None:
-                continue
-            if pending_submenu is not None:
-                submenu_stack.append(pending_submenu)
-                pending_submenu = None
-            if len(submenu_stack) > 0:
-                qualified_id = ">".join(submenu_stack + [title])
-            else:
-                qualified_id = title
-            entry = UbuntuBootEntryInfo(
-                id=qualified_id,
-                name=title,
-                kernel=None,
-                initrd=None,
-                cmdline=None,
-                device=None,
-                is_default=False,
-                boot_count=None,
-            )
-            rtnval.append(entry)
-            continue
+            if title is not None:
+                submenu_stack.append((title, depth))
+        elif line.startswith("menuentry "):
+            title = _extract_quoted_argument(line=line)
+            if title is not None:
+                submenu_titles = [item[0] for item in submenu_stack]
+                qualified_id = ">".join(submenu_titles + [title])
+                entry = UbuntuBootEntryInfo(
+                    id=qualified_id,
+                    name=title,
+                    kernel=None,
+                    initrd=None,
+                    cmdline=None,
+                    device=None,
+                    is_default=False,
+                    boot_count=None,
+                )
+                rtnval.append(entry)
+
+        if line.endswith("{"):
+            depth = depth + 1
 
     return rtnval
 
@@ -395,9 +400,10 @@ def _apply_grub_defaults_keys(
 
         Existing matching keys are replaced in place; absent keys are
         appended at the bottom.  Quoting style of the existing entry
-        is preserved when present (single-quoted, double-quoted, or
-        unquoted); when appending a new entry, the value is double-
-        quoted.
+        is preserved when present (single-quoted or double-quoted);
+        an unquoted entry stays unquoted only when the new value is a
+        plain shell word and is single-quoted otherwise; when
+        appending a new entry, the value is double-quoted.
 
         :param content: Original file body.
         :param updates: Mapping of ``KEY`` to desired raw string value
@@ -468,16 +474,38 @@ def _render_grub_value(
             rtnval = "'{}'".format(escaped)
             return rtnval
         if first == '"' and last == '"':
-            escaped = new_value.replace('"', '\\"')
+            escaped = _escape_double_quoted(value=new_value)
             rtnval = '"{}"'.format(escaped)
             return rtnval
 
     if len(existing_value) == 0:
-        escaped = new_value.replace('"', '\\"')
+        escaped = _escape_double_quoted(value=new_value)
         rtnval = '"{}"'.format(escaped)
         return rtnval
 
-    rtnval = new_value
+    # The existing value is unquoted (stock ``GRUB_DEFAULT=0``).  The
+    # file is sourced by a shell, so a replacement that carries spaces,
+    # ``>`` or any other shell syntax (menu titles do) must be quoted;
+    # ``shlex.quote`` leaves a plain word such as ``2`` or ``saved``
+    # unquoted and single-quotes everything else.
+    rtnval = shlex.quote(new_value)
+    return rtnval
+
+
+def _escape_double_quoted(*, value: str) -> str:
+    """
+        Escape ``value`` for use inside a double-quoted shell word:
+        backslash, double quote, ``$`` and backtick are the characters
+        the shell still interprets there.
+
+        :param value: The raw value.
+
+        :returns: The escaped value (without the surrounding quotes).
+    """
+    rtnval = value.replace("\\", "\\\\")
+    rtnval = rtnval.replace('"', '\\"')
+    rtnval = rtnval.replace("$", "\\$")
+    rtnval = rtnval.replace("`", "\\`")
     return rtnval
 
 
@@ -724,6 +752,26 @@ class UbuntuBootloaderManager(BaseFeatureManager):
     result_class = UbuntuBootloaderActionResult
     status_class = UbuntuBootloaderActionStatus
     feature_name = "bootloader-management"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuBootloaderManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuBootloaderManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
 
     # ------------------------------------------------------------------
     # Read verbs

@@ -30,6 +30,8 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
 
 _APT_GET = "apt-get"
 _APT_CACHE = "apt-cache"
@@ -145,6 +147,26 @@ class UbuntuPackageManager(BaseFeatureManager):
     result_class = UbuntuPackageActionResult
     status_class = UbuntuPackageActionStatus
     feature_name = "package-management"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuPackageManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuPackageManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
 
     # ------------------------------------------------------------------
     # Write verbs

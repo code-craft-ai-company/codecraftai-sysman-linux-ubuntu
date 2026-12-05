@@ -459,7 +459,7 @@ file-existence precondition).
 
 **Validates: Requirements 10.1**
 
-### Property 28: Reads Do Not Elevate
+### Property 28: Read Verbs Do Not Elevate
 
 *For any* read or idempotency-probe call, the runner is NEVER invoked with
 `elevated=True`.

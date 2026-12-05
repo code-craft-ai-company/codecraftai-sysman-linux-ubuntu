@@ -40,7 +40,8 @@ items (`[ ]`) identify follow-ups deferred to a later iteration.
 
 - [x] 10. Implement `get_time_sources()` for both backends —
   chrony parses `chronyc sources` columnar output; timesyncd
-  parses the `timedatectl show --property=...` block.
+  parses the `timedatectl show` / `show-timesync --property=...`
+  blocks.
 
 - [x] 11. Implement `get_drift()` for both backends — chrony
   parses `chronyc tracking` offset/frequency/jitter; timesyncd
@@ -132,7 +133,7 @@ items (`[ ]`) identify follow-ups deferred to a later iteration.
 - [x] 45. `test_enable_sync_skipped_when_already_enabled`
 - [x] 46. `test_disable_sync_invokes_systemctl`
 - [x] 47. `test_writes_elevate`
-- [x] 48. `test_reads_never_elevate`
+- [x] 48. `test_read_verbs_never_elevate`
 - [x] 49. `test_failed_command_surfaces_stderr`
 - [x] 50. `test_get_time_status_raises_on_unexpected_chronyc_failure`
 

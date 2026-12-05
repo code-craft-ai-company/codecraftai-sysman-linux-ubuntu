@@ -251,8 +251,10 @@ quoting.
 | `clear_old_dumps` | never (find is itself idempotent) |
 
 The skip check uses `cat` to read the defaults file and `systemctl
-is-active` / `systemctl is-enabled` to read the unit state. None of
-these probes elevate.
+is-active` / `systemctl is-enabled` to read the unit state.  The
+defaults-file read feeds the rewrite and runs with the write's
+elevation; the `systemctl` probes need no privilege and do not
+elevate.
 
 ---
 
@@ -304,8 +306,9 @@ status `DRY_RUN` with the `command` field populated.
 
 For any write verb invoked with `config.elevated=True`, every mutating
 runner call is invoked with `elevated=True`. For any read verb or
-idempotency probe, every runner call is invoked with `elevated=False`,
-regardless of the config.
+`systemctl` idempotency probe, every runner call is invoked with
+`elevated=False`, regardless of the config; the defaults-file read of a
+write verb runs with the write's elevation.
 
 **Validates: Requirements 9.1, 9.2, 9.3, 9.4**
 
@@ -324,7 +327,7 @@ returns an empty list rather than raising.
 
 **Validates: Requirements 5.3**
 
-### Property 9: Status Reads Never Elevate
+### Property 9: Status Read Verbs Never Elevate
 
 For any invocation of `get_kdump_status()`, every runner call is
 invoked with `elevated=False`, regardless of `config.elevated`.
@@ -465,7 +468,7 @@ Required tests:
 * `test_clear_old_dumps_invokes_find_with_mtime`
 * `test_get_dump_info_parses_dmesg_output`
 * `test_writes_elevate`
-* `test_reads_never_elevate`
+* `test_read_verbs_never_elevate`
 * `test_failed_command_surfaces_stderr`
 * `test_list_recent_dumps_raises_on_unexpected_failure`
 

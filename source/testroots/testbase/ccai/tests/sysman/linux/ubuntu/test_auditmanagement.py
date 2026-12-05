@@ -262,7 +262,7 @@ def test_persistent_rule_writes_to_rules_d():
 
 def test_remove_rule_invokes_auditctl():
     """
-        remove_rule dispatches ``auditctl -d -k <rule_id>`` for an
+        remove_rule dispatches ``auditctl -D -k <rule_id>`` for an
         existing rule.
     """
     runner = _MockCommandRunner()
@@ -284,12 +284,12 @@ def test_remove_rule_invokes_auditctl():
     testbase.assert_equal(result.status, UbuntuAuditActionStatus.SUCCESS)
     delete_calls = [
         c for c in runner.calls
-        if c["args"][:3] == ["auditctl", "-d", "-k"]
+        if c["args"][:3] == ["auditctl", "-D", "-k"]
     ]
     testbase.assert_equal(len(delete_calls), 1)
     testbase.assert_equal(
         delete_calls[0]["args"],
-        ["auditctl", "-d", "-k", "passwd_changes"],
+        ["auditctl", "-D", "-k", "passwd_changes"],
     )
     return
 
@@ -310,7 +310,7 @@ def test_remove_rule_skipped_when_absent():
     testbase.assert_equal(result.status, UbuntuAuditActionStatus.SKIPPED)
     invoked = [
         c for c in runner.calls
-        if c["args"][:3] == ["auditctl", "-d", "-k"]
+        if c["args"][:3] == ["auditctl", "-D", "-k"]
     ]
     testbase.assert_equal(invoked, [])
     return
@@ -627,10 +627,10 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Reads (list_rules / get_audit_status / search_events) never
-        pass elevated=True even when the config opts in.
+        Read verbs (list_rules / get_audit_status / search_events)
+        never pass elevated=True even when the config opts in.
     """
     runner = _MockCommandRunner()
     runner.results[("auditctl", "-l")] = RunResult(
@@ -777,4 +777,237 @@ def test_parse_ausearch_output_respects_limit():
     testbase.assert_equal(len(events), 2)
     testbase.assert_equal(events[0].event_id, 1)
     testbase.assert_equal(events[1].event_id, 2)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: persistent store safety and status propagation (MYT-184)
+# ----------------------------------------------------------------------
+
+
+_DROPIN_PATH = "/etc/audit/rules.d/99-ccai.rules"
+
+
+def _persistent_spec() -> UbuntuAuditRuleSpec:
+    """
+        Build a persistent watch rule spec.
+    """
+    rtnval = UbuntuAuditRuleSpec(
+        key="shadow_changes",
+        watch_path="/etc/shadow",
+        permissions="wa",
+        persistent=True,
+    )
+    return rtnval
+
+
+def test_persistent_add_keeps_earlier_rules_in_dropin():
+    """
+        The drop-in is appended to, not rebuilt: earlier rules stay.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("auditctl", "-l")] = RunResult(
+        exit_code=0, stdout="No rules\n", stderr="",
+    )
+    runner.results[("cat", _DROPIN_PATH)] = RunResult(
+        exit_code=0,
+        stdout="-w /etc/passwd -p wa -k passwd_changes\n",
+        stderr="",
+    )
+    manager = UbuntuAuditManager(
+        runner=runner, config=UbuntuAuditManagerConfig(elevated=True),
+    )
+
+    result = manager.add_rule(spec=_persistent_spec())
+
+    testbase.assert_equal(result.status, UbuntuAuditActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        "-w /etc/passwd -p wa -k passwd_changes\n"
+        "-w /etc/shadow -p wa -k shadow_changes\n",
+    )
+    return
+
+
+def test_persistent_add_does_not_rebuild_an_unreadable_dropin():
+    """
+        When the drop-in cannot be read (root-only file) it is not
+        rewritten from nothing, ``augenrules --load`` is not run, and
+        the verb reports FAILED.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("auditctl", "-l")] = RunResult(
+        exit_code=0, stdout="No rules\n", stderr="",
+    )
+    runner.results[("cat", _DROPIN_PATH)] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="cat: {}: Permission denied".format(_DROPIN_PATH),
+    )
+    manager = UbuntuAuditManager(
+        runner=runner, config=UbuntuAuditManagerConfig(elevated=True),
+    )
+
+    result = manager.add_rule(spec=_persistent_spec())
+
+    testbase.assert_equal(result.status, UbuntuAuditActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["cat", _DROPIN_PATH])
+    testbase.assert_true("Permission denied" in result.stderr)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(tee_calls, [])
+    reload_calls = [
+        c for c in runner.calls if c["args"][:1] == ["augenrules"]
+    ]
+    testbase.assert_equal(reload_calls, [])
+    return
+
+
+def test_persistent_add_reports_a_failed_dropin_write():
+    """
+        A failed ``tee`` of the drop-in makes the verb FAILED and
+        skips the reload.
+    """
+    runner = _MockCommandRunner()
+    _seed_no_rules(runner=runner)
+    runner.results[("tee", _DROPIN_PATH)] = RunResult(
+        exit_code=1, stdout="", stderr="tee: read-only file system",
+    )
+    manager = UbuntuAuditManager(
+        runner=runner, config=UbuntuAuditManagerConfig(elevated=True),
+    )
+
+    result = manager.add_rule(spec=_persistent_spec())
+
+    testbase.assert_equal(result.status, UbuntuAuditActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["tee", _DROPIN_PATH])
+    testbase.assert_equal(result.stderr, "tee: read-only file system")
+    reload_calls = [
+        c for c in runner.calls if c["args"][:1] == ["augenrules"]
+    ]
+    testbase.assert_equal(reload_calls, [])
+    return
+
+
+def test_persistent_add_reports_a_failed_reload():
+    """
+        A failed ``augenrules --load`` makes the verb FAILED.
+    """
+    runner = _MockCommandRunner()
+    _seed_no_rules(runner=runner)
+    runner.results[("augenrules", "--load")] = RunResult(
+        exit_code=1, stdout="", stderr="augenrules: rule error",
+    )
+    manager = UbuntuAuditManager(
+        runner=runner, config=UbuntuAuditManagerConfig(elevated=True),
+    )
+
+    result = manager.add_rule(spec=_persistent_spec())
+
+    testbase.assert_equal(result.status, UbuntuAuditActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["augenrules", "--load"])
+    testbase.assert_equal(result.stderr, "augenrules: rule error")
+    return
+
+
+def test_remove_rule_is_not_skipped_when_probes_fail():
+    """
+        When neither the runtime rule list nor the drop-in can be read
+        the rule is not reported as absent: the removal is dispatched
+        and the unreadable drop-in makes the verb FAILED.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("auditctl", "-l")] = RunResult(
+        exit_code=1, stdout="", stderr="You must be root to run this program",
+    )
+    runner.results[("cat", _DROPIN_PATH)] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="cat: {}: Permission denied".format(_DROPIN_PATH),
+    )
+    manager = UbuntuAuditManager(
+        runner=runner, config=UbuntuAuditManagerConfig(elevated=True),
+    )
+
+    result = manager.remove_rule(rule_id="shadow_changes")
+
+    testbase.assert_equal(result.status, UbuntuAuditActionStatus.FAILED)
+    delete_calls = [
+        c for c in runner.calls
+        if c["args"][:1] == ["auditctl"] and "shadow_changes" in c["args"]
+    ]
+    testbase.assert_equal(len(delete_calls), 1)
+    testbase.assert_equal(delete_calls[0]["elevated"], True)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_write_probes_run_with_the_write_elevation():
+    """
+        The probes a write verb runs before writing (``auditctl -l``,
+        the rules.d drop-in read, ``auditctl -s``) are root-only, so
+        they run with the write's elevation; without elevation
+        configured they stay unelevated.
+    """
+    for elevated in (True, False):
+        runner = _MockCommandRunner()
+        _seed_no_rules(runner=runner)
+        _seed_auditctl_status(runner=runner, enabled=0, pid=0)
+        manager = UbuntuAuditManager(
+            runner=runner,
+            config=UbuntuAuditManagerConfig(elevated=elevated),
+        )
+
+        manager.add_rule(spec=_persistent_spec())
+        manager.enable_auditing()
+
+        probe_calls = [
+            c for c in runner.calls
+            if c["args"] in (
+                ["auditctl", "-l"],
+                ["auditctl", "-s"],
+                ["cat", _DROPIN_PATH],
+            )
+        ]
+        probed = sorted({tuple(c["args"]) for c in probe_calls})
+        testbase.assert_equal(
+            probed,
+            [("auditctl", "-l"), ("auditctl", "-s"), ("cat", _DROPIN_PATH)],
+        )
+        for call in probe_calls:
+            testbase.assert_equal(call["elevated"], elevated)
+    return
+
+
+def test_remove_rule_deletes_by_key_with_capital_d():
+    """
+        remove_rule deletes by key with ``auditctl -D -k <key>``
+        (auditctl(8)); ``-d`` needs the exact rule and is never sent,
+        also when the rule lives only in the drop-in.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("auditctl", "-l")] = RunResult(
+        exit_code=0, stdout="No rules\n", stderr="",
+    )
+    runner.results[("cat", _DROPIN_PATH)] = RunResult(
+        exit_code=0,
+        stdout="-w /etc/shadow -p wa -k shadow_changes\n",
+        stderr="",
+    )
+    manager = UbuntuAuditManager(
+        runner=runner, config=UbuntuAuditManagerConfig(elevated=True),
+    )
+
+    result = manager.remove_rule(rule_id="shadow_changes")
+
+    testbase.assert_equal(result.status, UbuntuAuditActionStatus.SUCCESS)
+    auditctl_writes = [
+        c["args"] for c in runner.calls
+        if c["args"][:1] == ["auditctl"] and c["args"] != ["auditctl", "-l"]
+    ]
+    testbase.assert_equal(
+        auditctl_writes, [["auditctl", "-D", "-k", "shadow_changes"]],
+    )
     return

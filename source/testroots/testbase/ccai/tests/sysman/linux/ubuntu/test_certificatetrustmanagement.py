@@ -576,7 +576,7 @@ def test_user_store_writes_do_not_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         list_trusted_certs / get_cert_details never pass elevated=True
         to the runner.

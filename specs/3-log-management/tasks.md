@@ -93,7 +93,7 @@ items (`[ ]`) identify remaining work.
 - [x] 36. `test_configure_rotation_renders_size_token_when_provided`
 - [x] 37. `test_list_logs_combines_systemd_and_logrotate_entries`
 - [x] 38. `test_writes_pass_elevated_when_configured`
-- [x] 39. `test_reads_never_elevate`
+- [x] 39. `test_read_verbs_never_elevate`
 - [x] 40. `test_failed_command_returns_failed_result_with_stderr`
 - [x] 41. `test_log_entry_dataclass_round_trip`
 

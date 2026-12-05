@@ -687,10 +687,10 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        list_certificates / get_certificate never pass elevated=True
-        even when config.elevated=True.
+        The read verbs list_certificates / get_certificate never pass
+        elevated=True even when config.elevated=True.
     """
     canned = "\n".join([
         "  Certificate Name: web",
@@ -762,4 +762,286 @@ def test_query_error_exception_is_constructible():
     rendered = str(err)
     testbase.assert_equal("list_certificates" in rendered, True)
     testbase.assert_equal("parser failed" in rendered, True)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: EC keys, SANs and private-key bundles (MYT-478, MYT-244)
+# ----------------------------------------------------------------------
+
+
+def _self_signed_manager(runner: _MockCommandRunner):
+    """
+        Build a manager whose alias ``dev`` has no certificate yet.
+    """
+    runner.results[(
+        "cat", "/etc/letsencrypt/live/dev.pem",
+    )] = RunResult(exit_code=1, stdout="", stderr="")
+    config = UbuntuCertIssuanceManagerConfig(
+        backend=UbuntuIssuanceBackend.OPENSSL,
+    )
+    rtnval = UbuntuCertificateIssuanceManager(runner=runner, config=config)
+    return rtnval
+
+
+def test_self_signed_ec_key_selects_a_curve():
+    """
+        An EC key is requested by curve; ``-newkey ec:256`` would make
+        openssl look for a parameter file named 256.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = _self_signed_manager(runner)
+    spec = UbuntuCertificateRequestSpec(
+        alias="dev",
+        common_name="dev.local",
+        is_self_signed=True,
+        key_algorithm="EC",
+        key_length=256,
+    )
+    result = manager.request_certificate(spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuCertIssuanceActionStatus.SUCCESS)
+    openssl_calls = [c for c in runner.calls if c["args"][:2] == ["openssl", "req"]]
+    testbase.assert_equal(len(openssl_calls), 1)
+    testbase.assert_equal(
+        openssl_calls[0]["args"][2:7],
+        ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"],
+    )
+    return
+
+
+def test_self_signed_ec_key_with_unknown_length_is_rejected():
+    """
+        An EC key length without a standard curve fails before openssl
+        is called.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = _self_signed_manager(runner)
+    spec = UbuntuCertificateRequestSpec(
+        alias="dev",
+        common_name="dev.local",
+        is_self_signed=True,
+        key_algorithm="EC",
+        key_length=2048,
+    )
+    result = manager.request_certificate(spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuCertIssuanceActionStatus.FAILED)
+    req_calls = [c for c in runner.calls if c["args"][:2] == ["openssl", "req"]]
+    testbase.assert_equal(req_calls, [])
+    return
+
+
+def test_self_signed_request_carries_the_sans_into_the_certificate():
+    """
+        spec.sans reach the request (``-addext``) and the signing step
+        copies them into the certificate.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = _self_signed_manager(runner)
+    spec = UbuntuCertificateRequestSpec(
+        alias="dev",
+        common_name="dev.local",
+        is_self_signed=True,
+        sans=["alt.example", "192.0.2.10"],
+    )
+    result = manager.request_certificate(spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuCertIssuanceActionStatus.SUCCESS)
+    req_calls = [c for c in runner.calls if c["args"][:2] == ["openssl", "req"]]
+    sign_calls = [
+        c for c in runner.calls if c["args"][:3] == ["openssl", "x509", "-req"]
+    ]
+    testbase.assert_equal(len(req_calls), 1)
+    testbase.assert_equal(len(sign_calls), 1)
+    testbase.assert_equal(
+        req_calls[0]["args"][-2:],
+        ["-addext", "subjectAltName=DNS:dev.local,DNS:alt.example,IP:192.0.2.10"],
+    )
+    testbase.assert_equal(
+        sign_calls[0]["args"][-2:], ["-copy_extensions", "copy"],
+    )
+    return
+
+
+def test_self_signed_request_without_sans_adds_no_extension_arguments():
+    """
+        Without SANs the two openssl commands keep their plain form.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = _self_signed_manager(runner)
+    spec = UbuntuCertificateRequestSpec(
+        alias="dev", common_name="dev.local", is_self_signed=True,
+    )
+    manager.request_certificate(spec=spec)
+
+    req_calls = [c for c in runner.calls if c["args"][:2] == ["openssl", "req"]]
+    sign_calls = [
+        c for c in runner.calls if c["args"][:3] == ["openssl", "x509", "-req"]
+    ]
+    testbase.assert_equal(len(req_calls), 1)
+    testbase.assert_equal(len(sign_calls), 1)
+    testbase.assert_equal("-addext" in req_calls[0]["args"], False)
+    testbase.assert_equal("-copy_extensions" in sign_calls[0]["args"], False)
+    return
+
+
+def test_export_with_private_key_creates_a_0600_bundle_and_hides_the_payload():
+    """
+        A bundle holding the private key is created with mode 0600
+        before the payload is written, and tee's echo of the payload
+        is not returned on the result.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[(
+        "cat", "/etc/letsencrypt/live/web.pem",
+    )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    key_pem = "-----BEGIN PRIVATE KEY-----\nFAKEKEYBYTES\n-----END PRIVATE KEY-----\n"
+    runner.results[(
+        "cat", "/etc/letsencrypt/live/web.key",
+    )] = RunResult(exit_code=0, stdout=key_pem, stderr="")
+    runner.results[("cat", "/tmp/bundle.pem")] = RunResult(
+        exit_code=1, stdout="", stderr="",
+    )
+    runner.results[("tee", "/tmp/bundle.pem")] = RunResult(
+        exit_code=0, stdout="{}{}".format(key_pem, _foo_pem()), stderr="",
+    )
+
+    config = UbuntuCertIssuanceManagerConfig(elevated=True)
+    manager = UbuntuCertificateIssuanceManager(runner=runner, config=config)
+    result = manager.export_certificate(
+        alias="web", path="/tmp/bundle.pem", include_private_key=True,
+    )
+
+    testbase.assert_equal(result.status, UbuntuCertIssuanceActionStatus.SUCCESS)
+    testbase.assert_equal(result.stdout, "")
+    write_calls = [
+        c for c in runner.calls if c["args"][0] in ("install", "tee")
+    ]
+    testbase.assert_equal(
+        [c["args"] for c in write_calls],
+        [
+            ["install", "-m", "0600", "/dev/null", "/tmp/bundle.pem"],
+            ["tee", "/tmp/bundle.pem"],
+        ],
+    )
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    return
+
+
+def test_export_without_private_key_does_not_restrict_the_file():
+    """
+        A certificate-only export is public data: no install call.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[(
+        "cat", "/etc/letsencrypt/live/web.pem",
+    )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    runner.results[("cat", "/tmp/web.pem")] = RunResult(
+        exit_code=1, stdout="", stderr="",
+    )
+
+    config = UbuntuCertIssuanceManagerConfig(elevated=True)
+    manager = UbuntuCertificateIssuanceManager(runner=runner, config=config)
+    manager.export_certificate(alias="web", path="/tmp/web.pem")
+
+    install_calls = [c for c in runner.calls if c["args"][0] == "install"]
+    testbase.assert_equal(install_calls, [])
+    return
+
+
+def test_export_reads_run_with_the_write_elevation():
+    """
+        The reads export_certificate makes before writing (certificate,
+        root-only private key, destination) feed the write, so they run
+        with the write's elevation; without elevation configured they
+        stay unelevated.
+    """
+    key_pem = "-----BEGIN PRIVATE KEY-----\nFAKEKEYBYTES\n-----END PRIVATE KEY-----\n"
+    read_paths = [
+        "/etc/letsencrypt/live/web.pem",
+        "/etc/letsencrypt/live/web.key",
+        "/tmp/bundle.pem",
+    ]
+    for elevated in (True, False):
+        runner = _MockCommandRunner(
+            default_result=RunResult(exit_code=0, stdout="", stderr=""),
+        )
+        runner.results[("cat", read_paths[0])] = RunResult(
+            exit_code=0, stdout=_foo_pem(), stderr="",
+        )
+        runner.results[("cat", read_paths[1])] = RunResult(
+            exit_code=0, stdout=key_pem, stderr="",
+        )
+        runner.results[("cat", read_paths[2])] = RunResult(
+            exit_code=1, stdout="", stderr="",
+        )
+        config = UbuntuCertIssuanceManagerConfig(elevated=elevated)
+        manager = UbuntuCertificateIssuanceManager(
+            runner=runner, config=config,
+        )
+
+        result = manager.export_certificate(
+            alias="web", path="/tmp/bundle.pem", include_private_key=True,
+        )
+
+        testbase.assert_equal(
+            result.status, UbuntuCertIssuanceActionStatus.SUCCESS,
+        )
+        cat_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+        testbase.assert_equal(
+            [c["args"][1] for c in cat_calls], read_paths,
+        )
+        for call in cat_calls:
+            testbase.assert_equal(call["elevated"], elevated)
+    return
+
+
+def test_openssl_renew_copies_the_csr_extensions():
+    """
+        The openssl renew re-signs the stored CSR with
+        ``-copy_extensions copy`` so the subjectAltName survives
+        renewal.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[(
+        "cat", "/etc/letsencrypt/live/dev.pem",
+    )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    _seed_openssl_text(
+        runner=runner,
+        path="/etc/letsencrypt/live/dev.pem",
+        not_after=_near_expiry_not_after(),
+        subject="CN = dev.example.com",
+        issuer="CN = dev.example.com",
+    )
+    config = UbuntuCertIssuanceManagerConfig(
+        backend=UbuntuIssuanceBackend.OPENSSL, elevated=True,
+    )
+    manager = UbuntuCertificateIssuanceManager(runner=runner, config=config)
+
+    result = manager.renew_certificate(alias="dev")
+
+    testbase.assert_equal(result.status, UbuntuCertIssuanceActionStatus.SUCCESS)
+    sign_calls = [
+        c for c in runner.calls if c["args"][:3] == ["openssl", "x509", "-req"]
+    ]
+    testbase.assert_equal(len(sign_calls), 1)
+    testbase.assert_equal(
+        sign_calls[0]["args"][-2:], ["-copy_extensions", "copy"],
+    )
+    testbase.assert_equal(sign_calls[0]["elevated"], True)
     return

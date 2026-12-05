@@ -49,12 +49,12 @@ Unchecked items (`[ ]`) identify out-of-scope or follow-up work.
   - Enumerates `.crt` / `.pem` files via `ls`.
   - Reads each via `cat`, fingerprints in pure Python.
   - Parses metadata via `openssl x509 -text`.
-  - Reads never elevate.
+  - Read verbs never elevate.
 
 - [x] 11. Implement `get_cert_details(fingerprint)`:
   - Searches every supported store.
   - Returns `None` for unknown fingerprint.
-  - Reads never elevate.
+  - Read verbs never elevate.
   - Accepts colonised / non-colonised / prefixed input.
 
 - [x] 12. Implement `update_trust_store()`:
@@ -109,7 +109,7 @@ Unchecked items (`[ ]`) identify out-of-scope or follow-up work.
 
 - [x] 31. `test_user_store_writes_do_not_elevate`.
 
-- [x] 32. `test_reads_never_elevate`.
+- [x] 32. `test_read_verbs_never_elevate`.
 
 - [x] 33. `test_failed_command_surfaces_stderr`.
 

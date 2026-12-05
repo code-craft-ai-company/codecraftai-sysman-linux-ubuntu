@@ -219,8 +219,11 @@ standard Ubuntu hosts where the process does not run as root.
 1. WHEN `elevated=True` THE SYSTEM SHALL pass `elevated=True` for
    every write verb (`add_export`, `remove_export`, `reload_exports`,
    `set_export_options`) and any chained `exportfs -ra` dispatches.
-2. WHEN performing reads (`list_exports`, `get_export_status`) THE
-   SYSTEM SHALL pass `elevated=False` regardless of the config.
+2. WHEN performing read verbs (`list_exports`, `get_export_status`)
+   THE SYSTEM SHALL pass `elevated=False` regardless of the config
+   (read verbs never elevate).  The `cat /etc/exports` a write verb
+   runs before rewriting the file SHALL run with the write's
+   elevation.
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on
    every path.
 

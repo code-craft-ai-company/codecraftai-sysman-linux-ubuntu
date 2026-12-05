@@ -434,7 +434,7 @@ imports them directly for parser-only tests.
 | `test_list_groups_returns_list`                       | enumerate slices + parse show props                     |
 | `test_get_group_usage_parses_cpu_stat`                | parse `cpu.stat` / `memory.current` / `io.stat`         |
 | `test_writes_elevate`                                 | `elevated=True` reaches the runner for writes           |
-| `test_reads_never_elevate`                            | reads always run with `elevated=False`                  |
+| `test_read_verbs_never_elevate`                            | reads always run with `elevated=False`                  |
 | `test_failed_command_surfaces_stderr`                 | non-zero exit -> FAILED with stderr captured            |
 
 ---

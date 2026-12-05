@@ -102,7 +102,7 @@ All tasks are unchecked — new feature.
 - [ ] 41. Add `test_remove_samba_user_invokes_smbpasswd`.
 - [ ] 42. Add `test_list_samba_users_parses_pdbedit_output`.
 - [ ] 43. Add `test_writes_elevate`.
-- [ ] 44. Add `test_reads_never_elevate`.
+- [ ] 44. Add `test_read_verbs_never_elevate`.
 - [ ] 45. Add `test_failed_command_surfaces_stderr`.
 - [ ] 46. Add `test_password_redacted_in_recorded_command`.
 

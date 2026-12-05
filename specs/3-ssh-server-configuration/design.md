@@ -358,13 +358,12 @@ via `tee`.  If no line matches, return `SKIPPED`.
 | Read sshd_config | `cat /etc/ssh/sshd_config` |
 | Read authorized_keys | `cat /home/<user>/.ssh/authorized_keys` |
 
-All read commands pass `elevated=False` regardless of
-`config.elevated`.  Per the contract, reads MUST NOT pass
-`elevated=True`.  A non-root runner that encounters a permission
-denial on `cat` will receive a non-zero exit code, which the manager
-maps to "file does not exist" (returns `None` / empty list / `SKIPPED`
-on writes).  This is consistent with `cat`'s exit-code semantics and
-with the prior wave-1 modules.
+Read verbs pass `elevated=False` regardless of `config.elevated`
+(read verbs never elevate).  The `cat` a write verb runs before
+rewriting the file feeds the write and runs with the write's elevation
+(`config.elevated`): a non-root operator cannot read another user's
+`authorized_keys`.  A write whose read fails for a reason other than a
+missing file returns `FAILED` and writes nothing.
 
 ---
 

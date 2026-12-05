@@ -120,7 +120,7 @@
   - `test_get_queue_status_empty_queue`.
   - `test_flush_queue_invokes_postqueue`.
   - `test_writes_elevate`.
-  - `test_reads_never_elevate`.
+  - `test_read_verbs_never_elevate`.
   - `test_failed_command_surfaces_stderr`.
   - `test_add_alias_failed_when_newaliases_fails`.
   - Module-level parser sanity tests for postconf / aliases / mailq.

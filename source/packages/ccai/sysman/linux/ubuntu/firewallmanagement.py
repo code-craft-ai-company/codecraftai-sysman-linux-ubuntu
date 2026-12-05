@@ -13,9 +13,11 @@
         :class:`UbuntuFirewallQueryError` on reads.
 
     Elevation policy:
-        Write verbs honour ``config.elevated``.  Reads (``query_zone``,
-        ``query_all_zones``, ``query_state``) and idempotency probes
-        never elevate.
+        Write verbs honour ``config.elevated``.  Read verbs
+        (``query_zone``, ``query_all_zones``, ``query_state``) never
+        elevate.  The ``ufw status verbose`` idempotency probe of a
+        write verb runs with the write's elevation, because ufw refuses
+        to run for a non-root user.
 
     Surface choices:
         * Idempotency for every ``add_*`` / ``remove_*`` verb is
@@ -45,6 +47,7 @@ from ccai.sysman.common.featurebase import (
 
 
 _UFW = "ufw"
+_GETENT = "getent"
 _DEFAULT_ZONE = "default"
 
 _VALID_ACTION_VERBS = frozenset({"allow", "deny", "reject", "limit"})
@@ -213,8 +216,10 @@ class UbuntuFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        info = self.query_zone(zone=zone)
-        if service in info.services:
+        info = self._query_zone(
+            zone=zone, elevated=self._config.elevated,
+        )
+        if self._service_present(info=info, service=service):
             skipped = self._build_result(
                 status=UbuntuFirewallActionStatus.SKIPPED,
                 zone=zone,
@@ -264,8 +269,10 @@ class UbuntuFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        info = self.query_zone(zone=zone)
-        if service not in info.services:
+        info = self._query_zone(
+            zone=zone, elevated=self._config.elevated,
+        )
+        if not self._service_present(info=info, service=service):
             skipped = self._build_result(
                 status=UbuntuFirewallActionStatus.SKIPPED,
                 zone=zone,
@@ -323,7 +330,9 @@ class UbuntuFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        info = self.query_zone(zone=zone)
+        info = self._query_zone(
+            zone=zone, elevated=self._config.elevated,
+        )
         if port_spec in info.ports:
             skipped = self._build_result(
                 status=UbuntuFirewallActionStatus.SKIPPED,
@@ -378,7 +387,9 @@ class UbuntuFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        info = self.query_zone(zone=zone)
+        info = self._query_zone(
+            zone=zone, elevated=self._config.elevated,
+        )
         if port_spec not in info.ports:
             skipped = self._build_result(
                 status=UbuntuFirewallActionStatus.SKIPPED,
@@ -455,7 +466,9 @@ class UbuntuFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        info = self.query_zone(zone=zone)
+        info = self._query_zone(
+            zone=zone, elevated=self._config.elevated,
+        )
         existing_normalised = [
             _normalise_rule(rule=existing) for existing in info.rich_rules
         ]
@@ -513,7 +526,9 @@ class UbuntuFirewallManager(BaseFeatureManager):
             )
             return dry
 
-        info = self.query_zone(zone=zone)
+        info = self._query_zone(
+            zone=zone, elevated=self._config.elevated,
+        )
         existing_normalised = [
             _normalise_rule(rule=existing) for existing in info.rich_rules
         ]
@@ -630,6 +645,21 @@ class UbuntuFirewallManager(BaseFeatureManager):
                 ``"default"`` or when the runner returns a non-zero
                 exit with non-empty stderr.
         """
+        rtnval = self._query_zone(zone=zone, elevated=False)
+        return rtnval
+
+    def _query_zone(self, *, zone: str, elevated: bool) -> UbuntuZoneInfo:
+        """
+            Run and parse ``ufw status verbose``.  :meth:`query_zone`
+            calls this without elevation; the idempotency probe of a
+            write verb passes the write's elevation.
+
+            :param zone: Must be ``"default"``.
+            :param elevated: Elevation for the ``ufw`` call.
+
+            :returns: The parsed :class:`UbuntuZoneInfo`.
+            :raises UbuntuFirewallQueryError: As :meth:`query_zone`.
+        """
         if zone != _DEFAULT_ZONE:
             raise UbuntuFirewallQueryError(
                 command=[],
@@ -641,7 +671,7 @@ class UbuntuFirewallManager(BaseFeatureManager):
             )
 
         command = [_UFW, "status", "verbose"]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0 and len(run_result.stderr.strip()) > 0:
             raise UbuntuFirewallQueryError(
                 command=command,
@@ -698,6 +728,47 @@ class UbuntuFirewallManager(BaseFeatureManager):
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _service_present(
+        self,
+        *,
+        info: UbuntuZoneInfo,
+        service: str,
+    ) -> bool:
+        """
+            Decide whether ``service`` is allowed in the parsed status.
+
+            ufw keeps the name in the ``To`` column only for
+            application profiles (``OpenSSH``).  A name taken from
+            ``/etc/services`` (``http``, ``ssh``) is stored and listed
+            as its port (``80/tcp``), so when the name is not listed
+            it is resolved with ``getent services`` and the resulting
+            port forms are looked up in ``info.ports``.
+
+            :param info: The parsed :class:`UbuntuZoneInfo`.
+            :param service: The service or application-profile name.
+
+            :returns: True when the service is currently allowed.
+        """
+        if service in info.services:
+            rtnval = True
+            return rtnval
+
+        resolve_command = [_GETENT, "services", service]
+        resolve_result = self._runner.run(
+            list(resolve_command), elevated=False,
+        )
+        if resolve_result.exit_code != 0:
+            rtnval = False
+            return rtnval
+
+        candidates = _service_port_candidates(text=resolve_result.stdout)
+        rtnval = False
+        for candidate in candidates:
+            if candidate in info.ports:
+                rtnval = True
+                break
+        return rtnval
 
     def _reject_non_default_zone(
         self,
@@ -920,6 +991,15 @@ def _parse_status_verbose(*, text: str) -> UbuntuZoneInfo:
         action_verb = _action_from_column(column=action_col)
 
         if from_col.startswith("Anywhere"):
+            # Only an inbound ALLOW / LIMIT row opens the port or the
+            # application profile.  DENY / REJECT rows and outbound or
+            # routed rows (``ALLOW OUT``, ``ALLOW FWD``) must not make
+            # the idempotency probes report the target as open.
+            if not _row_opens_inbound(
+                action_verb=action_verb, column=action_col,
+            ):
+                continue
+
             if _NUMERIC_PORT_PATTERN.match(to_col):
                 # Strip any "(v6)" suffix and de-duplicate.
                 base_token = to_col.split()[0]
@@ -948,6 +1028,68 @@ def _parse_status_verbose(*, text: str) -> UbuntuZoneInfo:
                 info.rich_rules.append(normalised)
 
     return info
+
+
+def _row_opens_inbound(
+    *,
+    action_verb: Optional[str],
+    column: str,
+) -> bool:
+    """
+        Decide whether a status-table row opens its ``To`` target for
+        inbound traffic.
+
+        :param action_verb: The verb parsed from the ``Action`` column
+                            (``None`` when unrecognised; treated as
+                            ``allow`` like the rich-rule branch does).
+        :param column: The raw ``Action`` column value (``ALLOW IN``,
+                       ``DENY IN``, ``ALLOW OUT``, ``ALLOW FWD``).
+
+        :returns: True for an inbound ``allow`` / ``limit`` row.
+    """
+    if action_verb in ("deny", "reject"):
+        rtnval = False
+        return rtnval
+
+    direction_tokens = column.upper().split()[1:]
+    if "OUT" in direction_tokens or "FWD" in direction_tokens:
+        rtnval = False
+        return rtnval
+
+    rtnval = True
+    return rtnval
+
+
+def _service_port_candidates(*, text: str) -> list[str]:
+    """
+        Parse ``getent services <name>`` stdout into the ``To`` column
+        forms ufw may display for that service.
+
+        ``ufw allow http`` is stored and listed as ``80/tcp``; a name
+        that ``/etc/services`` defines for both protocols is listed as
+        the bare port.  Both forms are returned for every line.
+
+        :param text: Raw ``getent services`` stdout
+                     (``http    80/tcp www``).
+
+        :returns: Candidate ``"<port>/<proto>"`` and ``"<port>"``
+                  strings; empty when nothing could be parsed.
+    """
+    rtnval: list[str] = []
+    for raw_line in text.splitlines():
+        tokens = raw_line.split()
+        if len(tokens) < 2:
+            continue
+        port_proto = tokens[1]
+        if "/" not in port_proto:
+            continue
+        port_text = port_proto.split("/", 1)[0]
+        if not port_text.isdigit():
+            continue
+        for candidate in (port_proto, port_text):
+            if candidate not in rtnval:
+                rtnval.append(candidate)
+    return rtnval
 
 
 def _action_from_column(*, column: str) -> Optional[str]:

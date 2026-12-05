@@ -96,8 +96,8 @@ Every verb routes through the active backend.  The full table:
 | Verb               | CHRONY                                        | TIMESYNCD                                                       |
 |--------------------|-----------------------------------------------|-----------------------------------------------------------------|
 | `get_time_status`  | `chronyc tracking`                            | `timedatectl status`                                            |
-| `get_time_sources` | `chronyc sources`                             | `timedatectl show --property=NTP --property=NTPSynchronized --property=SystemNTPServers --property=FallbackNTPServers --property=ServerName --property=ServerAddress` |
-| `get_drift`        | `chronyc tracking` (parse offset/freq/jitter) | `timedatectl show --property=NTPMessage --property=ServerName`  |
+| `get_time_sources` | `chronyc sources`                             | `timedatectl show --property=NTP --property=NTPSynchronized` + `timedatectl show-timesync --property=SystemNTPServers --property=FallbackNTPServers --property=ServerName --property=ServerAddress` |
+| `get_drift`        | `chronyc tracking` (parse offset/freq/jitter) | `timedatectl show-timesync --property=NTPMessage --property=ServerName`  |
 | `add_time_source`  | append `pool <s> iburst` to chrony.conf, restart chrony | rewrite `NTP=` of timesyncd.conf, restart systemd-timesyncd |
 | `remove_time_source` | remove `server`/`pool` line, restart chrony | rewrite `NTP=` line, restart systemd-timesyncd                  |
 | `set_time_servers` | rewrite all `pool` lines, restart chrony      | rewrite `NTP=` line, restart systemd-timesyncd                  |
@@ -198,7 +198,9 @@ keeps responsibility at the caller.
    last-Rx token; the seventh is the sample-offset token (parsed via
    `±<num>{ns,us,ms,s}`).  Map the second character of `MS` onto
    `selected`/`candidate`/`unreachable`.
-3. **Timesyncd**: dispatch `timedatectl show --property=...`.
+3. **Timesyncd**: dispatch `timedatectl show --property=NTP
+   --property=NTPSynchronized` and `timedatectl show-timesync
+   --property=...` (server properties).
    Combine `SystemNTPServers` + `FallbackNTPServers` (deduplicated
    in declaration order); mark the `ServerName` entry as
    `selected`; mark the rest as `candidate`.
@@ -326,7 +328,8 @@ short-circuit reads.
 - A `_MockCommandRunner` records every `run` call and returns
   pre-seeded `RunResult` values keyed by argv tuple.
 - Parser tests for `chronyc tracking`, `chronyc sources`,
-  `timedatectl status`, `timedatectl show --property=...`, and the
+  `timedatectl status`, `timedatectl show` / `show-timesync
+  --property=...`, and the
   `NTPMessage={ ... }` blob.
 - Idempotency tests for `add_time_source` / `remove_time_source` /
   `set_time_servers` driven by pre-seeded `cat` output.

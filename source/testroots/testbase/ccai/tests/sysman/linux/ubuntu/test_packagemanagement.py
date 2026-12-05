@@ -13,6 +13,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.linux.ubuntu.packagemanagement import (
     UbuntuPackageActionStatus,
     UbuntuPackageManager,
@@ -710,4 +712,75 @@ def test_list_installed_raises_on_runner_failure():
     except UbuntuPackageQueryError:
         raised = True
     testbase.assert_true(raised)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: managers work without a typed config (MYT-482)
+# ----------------------------------------------------------------------
+
+
+def test_manager_built_without_config_uses_its_typed_config():
+    """
+        ``config`` is optional: a manager built with only a runner gets
+        its own config type and its verbs do not fail on a missing
+        attribute.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("dpkg", "-s", "nginx")] = _dpkg_s_not_installed_result(
+        name="nginx",
+    )
+
+    manager = UbuntuPackageManager(runner=runner)
+    result = manager.install_package(name="nginx")
+
+    testbase.assert_true(
+        isinstance(manager.config, UbuntuPackageManagerConfig)
+    )
+    testbase.assert_equal(result.status, UbuntuPackageActionStatus.SUCCESS)
+    return
+
+
+def test_manager_upgrades_a_plain_feature_config():
+    """
+        A coordinator may hand every manager one shared base config;
+        ``dry_run`` and ``elevated`` are kept on the typed config.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("dpkg", "-s", "nginx")] = _dpkg_s_not_installed_result(
+        name="nginx",
+    )
+
+    manager = UbuntuPackageManager(
+        runner=runner, config=FeatureConfig(elevated=True),
+    )
+    manager.install_package(name="nginx")
+
+    testbase.assert_true(
+        isinstance(manager.config, UbuntuPackageManagerConfig)
+    )
+    testbase.assert_equal(manager.config.elevated, True)
+    write_calls = [
+        c for c in runner.calls
+        if c["args"][:3] == ["apt-get", "install", "-y"]
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    return
+
+
+def test_manager_keeps_the_typed_config_it_is_given():
+    """
+        A config of the manager's own type is stored as it is.
+    """
+    runner = _MockCommandRunner()
+    config = UbuntuPackageManagerConfig(elevated=True)
+
+    manager = UbuntuPackageManager(runner=runner, config=config)
+
+    testbase.assert_true(manager.config is config)
     return

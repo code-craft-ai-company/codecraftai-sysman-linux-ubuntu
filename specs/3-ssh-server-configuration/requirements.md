@@ -294,9 +294,11 @@ on standard Ubuntu hosts where the process does not run as root.
    `remove_sshd_setting`, `add_match_block`, `remove_match_block`,
    `add_authorized_key`, `remove_authorized_key`, `reload_sshd`,
    `test_sshd_config`).
-2. WHEN performing reads (`get_sshd_setting`, `list_sshd_settings`,
-   `list_match_blocks`, `list_authorized_keys`) THE SYSTEM SHALL
-   pass `elevated=False` regardless of config.
+2. WHEN performing read verbs (`get_sshd_setting`,
+   `list_sshd_settings`, `list_match_blocks`, `list_authorized_keys`)
+   THE SYSTEM SHALL pass `elevated=False` regardless of config (read
+   verbs never elevate).  The `cat` a write verb runs before rewriting
+   the file SHALL run with the write's elevation.
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on
    every path.
 4. (Pilot follow-up) Authorized-key writes for the calling user

@@ -42,6 +42,14 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
+from ccai.sysman.linux.ubuntu.writesafety import (
+    READ_FAILED_MESSAGE,
+    find_config_value_problem,
+    read_for_write,
+)
+
 
 _DEFAULT_ENVIRONMENT_FILE = "/etc/environment"
 _DEFAULT_PROFILE_D_DROPIN = "/etc/profile.d/ccai.sh"
@@ -52,6 +60,10 @@ _USER_BLOCK_BEGIN = "# --- ccai env start ---"
 _USER_BLOCK_END = "# --- ccai env end ---"
 
 _BARE_ENV_PATTERN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+_VARIABLE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+
+# Characters that keep a meaning inside a double-quoted shell word.
+_SHELL_DOUBLE_QUOTE_SPECIALS = ("\\", '"', "$", "`")
 _EXPORT_ENV_PATTERN = re.compile(
     r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$"
 )
@@ -161,6 +173,26 @@ class UbuntuEnvironmentConfigurationManager(BaseFeatureManager):
     status_class = UbuntuEnvActionStatus
     feature_name = "environment-configuration"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuEnvironmentManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuEnvironmentManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
+
     # ------------------------------------------------------------------
     # System-scope write verbs
     # ------------------------------------------------------------------
@@ -184,8 +216,49 @@ class UbuntuEnvironmentConfigurationManager(BaseFeatureManager):
         env_path = self._config.environment_file
         profile_path = self._config.profile_d_drop_in
 
-        env_existing = self._read_file(path=env_path)
-        profile_existing = self._read_file(path=profile_path)
+        problem = _find_variable_problem(name=name, value=value)
+        if problem is not None:
+            rejected = self._build_result(
+                status=UbuntuEnvActionStatus.FAILED,
+                name=name,
+                value=None,
+                scope=UbuntuEnvScope.SYSTEM,
+                user=None,
+                path=env_path,
+                command=["tee", env_path],
+                message=problem,
+                stderr=problem,
+            )
+            return rejected
+
+        # Both files are written back whole, so a read that failed for
+        # any reason other than a missing file stops the verb.
+        env_existing, env_read_failure = read_for_write(
+            runner=self._runner, path=env_path,
+            elevated=self._config.elevated,
+        )
+        if env_read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=env_read_failure,
+                name=name,
+                scope=UbuntuEnvScope.SYSTEM,
+                user=None,
+                path=env_path,
+            )
+            return failed
+        profile_existing, profile_read_failure = read_for_write(
+            runner=self._runner, path=profile_path,
+            elevated=self._config.elevated,
+        )
+        if profile_read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=profile_read_failure,
+                name=name,
+                scope=UbuntuEnvScope.SYSTEM,
+                user=None,
+                path=profile_path,
+            )
+            return failed
 
         env_current = "" if env_existing is None else env_existing
         profile_current = "" if profile_existing is None else profile_existing
@@ -296,8 +369,34 @@ class UbuntuEnvironmentConfigurationManager(BaseFeatureManager):
         env_path = self._config.environment_file
         profile_path = self._config.profile_d_drop_in
 
-        env_existing = self._read_file(path=env_path)
-        profile_existing = self._read_file(path=profile_path)
+        # A file that could not be read may still hold the variable:
+        # that is a failure, not "variable not present".
+        env_existing, env_read_failure = read_for_write(
+            runner=self._runner, path=env_path,
+            elevated=self._config.elevated,
+        )
+        if env_read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=env_read_failure,
+                name=name,
+                scope=UbuntuEnvScope.SYSTEM,
+                user=None,
+                path=env_path,
+            )
+            return failed
+        profile_existing, profile_read_failure = read_for_write(
+            runner=self._runner, path=profile_path,
+            elevated=self._config.elevated,
+        )
+        if profile_read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=profile_read_failure,
+                name=name,
+                scope=UbuntuEnvScope.SYSTEM,
+                user=None,
+                path=profile_path,
+            )
+            return failed
 
         env_current = "" if env_existing is None else env_existing
         profile_current = "" if profile_existing is None else profile_existing
@@ -535,7 +634,36 @@ class UbuntuEnvironmentConfigurationManager(BaseFeatureManager):
 
         path = self._user_profile_path(home_dir=home_dir)
 
-        existing = self._read_file(path=path)
+        problem = _find_variable_problem(name=name, value=value)
+        if problem is not None:
+            rejected = self._build_result(
+                status=UbuntuEnvActionStatus.FAILED,
+                name=name,
+                value=None,
+                scope=UbuntuEnvScope.USER,
+                user=user,
+                path=path,
+                command=["tee", path],
+                message=problem,
+                stderr=problem,
+            )
+            return rejected
+
+        # The profile is written back whole, so a read that failed for
+        # any reason other than a missing file stops the verb.
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=read_failure,
+                name=name,
+                scope=UbuntuEnvScope.USER,
+                user=user,
+                path=path,
+            )
+            return failed
         existing_content = "" if existing is None else existing
         desired_content = _set_user_block_export(
             content=existing_content, name=name, value=value,
@@ -622,7 +750,19 @@ class UbuntuEnvironmentConfigurationManager(BaseFeatureManager):
 
         path = self._user_profile_path(home_dir=home_dir)
 
-        existing = self._read_file(path=path)
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=read_failure,
+                name=name,
+                scope=UbuntuEnvScope.USER,
+                user=user,
+                path=path,
+            )
+            return failed
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuEnvActionStatus.SKIPPED,
@@ -784,6 +924,43 @@ class UbuntuEnvironmentConfigurationManager(BaseFeatureManager):
         )
         return run_result
 
+    def _build_read_failure(
+        self,
+        *,
+        read_failure,
+        name: Optional[str],
+        scope: Optional[UbuntuEnvScope],
+        user: Optional[str],
+        path: str,
+    ) -> UbuntuEnvActionResult:
+        """
+            Build the ``FAILED`` result of a write verb whose read of
+            the current file content failed.  Nothing is written.
+
+            :param read_failure: The failed read's ``RunResult``.
+            :param name: The variable name to echo on the result.
+            :param scope: The scope targeted.
+            :param user: The username for USER scope.
+            :param path: The file that could not be read.
+
+            :returns: The :class:`UbuntuEnvActionResult`.
+        """
+        rtnval = UbuntuEnvActionResult(
+            status=UbuntuEnvActionStatus.FAILED,
+            detail=name,
+            exit_code=read_failure.exit_code,
+            stdout=read_failure.stdout,
+            stderr=read_failure.stderr,
+            command=["cat", path],
+            name=name,
+            value=None,
+            scope=scope,
+            user=user,
+            path=path,
+            message=READ_FAILED_MESSAGE,
+        )
+        return rtnval
+
     def _build_result(
         self,
         *,
@@ -876,7 +1053,7 @@ def _parse_export_env(*, text: str) -> dict[str, str]:
             continue
         name = match.group(1)
         raw_value = match.group(2)
-        rtnval[name] = _strip_quotes(value=raw_value)
+        rtnval[name] = _strip_shell_quotes(value=raw_value)
     return rtnval
 
 
@@ -897,13 +1074,95 @@ def _strip_quotes(*, value: str) -> str:
 
 def _escape_value(*, value: str) -> str:
     """
-        Escape a value for double-quoted shell rendering.
+        Escape a value for the double-quoted ``NAME="value"`` form of
+        ``/etc/environment``, which is read by ``pam_env`` and not by
+        a shell.
 
         :param value: The raw value.
 
         :returns: The escaped value (no surrounding quotes).
     """
     rtnval = value.replace("\\", "\\\\").replace('"', '\\"')
+    return rtnval
+
+
+def _escape_shell_value(*, value: str) -> str:
+    """
+        Escape a value for an ``export NAME="value"`` line of a file
+        that a login shell sources.
+
+        Inside double quotes the shell still performs parameter
+        expansion and command substitution, so besides backslash and
+        double quote the ``$`` and backtick characters are escaped;
+        the value is then stored literally.
+
+        :param value: The raw value.
+
+        :returns: The escaped value (no surrounding quotes).
+    """
+    pieces: list[str] = []
+    for character in value:
+        if character in _SHELL_DOUBLE_QUOTE_SPECIALS:
+            pieces.append("\\")
+        pieces.append(character)
+    rtnval = "".join(pieces)
+    return rtnval
+
+
+def _strip_shell_quotes(*, value: str) -> str:
+    """
+        Undo the quoting of the value part of an ``export NAME=value``
+        line: a double-quoted value has its backslash escapes of
+        ``\\``, ``"``, ``$`` and backtick removed, a single-quoted
+        value is taken literally, anything else is returned as it is.
+
+        :param value: Raw value text.
+
+        :returns: The unquoted value.
+    """
+    if len(value) >= 2 and value.startswith("'") and value.endswith("'"):
+        rtnval = value[1:-1]
+        return rtnval
+
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        inner = value[1:-1]
+        pieces: list[str] = []
+        index = 0
+        while index < len(inner):
+            character = inner[index]
+            if character == "\\" and index + 1 < len(inner):
+                following = inner[index + 1]
+                if following in _SHELL_DOUBLE_QUOTE_SPECIALS:
+                    pieces.append(following)
+                    index = index + 2
+                    continue
+            pieces.append(character)
+            index = index + 1
+        rtnval = "".join(pieces)
+        return rtnval
+
+    rtnval = value
+    return rtnval
+
+
+def _find_variable_problem(*, name: str, value: str) -> Optional[str]:
+    """
+        Check a variable name and value before they are rendered into
+        ``/etc/environment`` and the shell profile files.
+
+        :param name: The variable name.
+        :param value: The variable value.
+
+        :returns: ``None`` when both are acceptable; otherwise an
+                  error message.
+    """
+    if not isinstance(name, str) or _VARIABLE_NAME_PATTERN.match(name) is None:
+        rtnval: Optional[str] = (
+            "variable name must match [A-Za-z_][A-Za-z0-9_]*"
+        )
+        return rtnval
+
+    rtnval = find_config_value_problem(field="value", value=value)
     return rtnval
 
 
@@ -986,7 +1245,7 @@ def _set_export_line(*, content: str, name: str, value: str) -> str:
 
         :returns: The updated file content.
     """
-    escaped = _escape_value(value=value)
+    escaped = _escape_shell_value(value=value)
     new_line = 'export {}="{}"'.format(name, escaped)
 
     if len(content) == 0:
@@ -1082,7 +1341,7 @@ def _set_user_block_export(
 
         :returns: The updated file content.
     """
-    escaped = _escape_value(value=value)
+    escaped = _escape_shell_value(value=value)
     new_line = 'export {}="{}"'.format(name, escaped)
 
     block_start_idx, block_end_idx = _find_user_block(content=content)

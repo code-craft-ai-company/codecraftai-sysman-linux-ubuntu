@@ -766,7 +766,7 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Read verbs must always pass ``elevated=False`` to the
         runner, regardless of ``config.elevated``.
@@ -853,4 +853,67 @@ def test_parse_show_output_dict():
     testbase.assert_equal(parsed["ActiveState"], "active")
     testbase.assert_equal(parsed["MemoryMax"], "536870912")
     testbase.assert_equal(parsed["IOWeight"], "200")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: CPUQuotaPerSecUSec is printed as a time span (MYT-626)
+# ----------------------------------------------------------------------
+
+
+def test_parse_cpu_quota_handles_systemd_time_spans():
+    """
+        ``systemctl show`` prints the quota as a time span: 50% is
+        ``500ms`` and 150% is ``1.5s``.
+    """
+    testbase.assert_equal(_parse_cpu_quota(raw="500ms"), 50)
+    testbase.assert_equal(_parse_cpu_quota(raw="1.5s"), 150)
+    testbase.assert_equal(_parse_cpu_quota(raw="2s 500ms"), 250)
+    testbase.assert_equal(_parse_cpu_quota(raw="1s"), 100)
+    testbase.assert_equal(_parse_cpu_quota(raw="not-a-span"), None)
+    return
+
+
+def test_set_cpu_limit_zero_clears_a_quota_reported_as_time_span():
+    """
+        Clearing the limit is dispatched when the current quota reads
+        ``500ms``; it used to parse as "no limit" and be SKIPPED.
+    """
+    runner = _MockCommandRunner()
+    _seed_show_property(
+        runner, name="batch", props=["CPUQuotaPerSecUSec"],
+        body="CPUQuotaPerSecUSec=500ms\n",
+    )
+
+    config = UbuntuResourceControlManagerConfig(elevated=True)
+    manager = UbuntuResourceControlManager(runner=runner, config=config)
+
+    manager.set_cpu_limit(name="batch", percent=0)
+
+    mutating = [
+        call for call in runner.calls
+        if call["args"][0] == "systemctl" and call["args"][1] == "set-property"
+    ]
+    testbase.assert_equal(len(mutating), 1)
+    testbase.assert_equal(
+        mutating[0]["args"],
+        ["systemctl", "set-property", "batch.slice", "CPUQuota="],
+    )
+    return
+
+
+def test_set_cpu_limit_skipped_when_time_span_matches():
+    """
+        A quota of ``500ms`` already is 50%: SKIPPED.
+    """
+    runner = _MockCommandRunner()
+    _seed_show_property(
+        runner, name="batch", props=["CPUQuotaPerSecUSec"],
+        body="CPUQuotaPerSecUSec=500ms\n",
+    )
+
+    manager = UbuntuResourceControlManager(runner=runner)
+    result = manager.set_cpu_limit(name="batch", percent=50)
+
+    testbase.assert_equal(result.status, UbuntuResourceControlActionStatus.SKIPPED)
     return

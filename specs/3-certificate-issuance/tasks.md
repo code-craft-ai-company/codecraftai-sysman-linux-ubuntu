@@ -65,12 +65,12 @@ Unchecked items (`[ ]`) identify out-of-scope or follow-up work.
   - Resolve alias to a path under `config.cert_dir`.
   - Return `None` for unknown alias.
   - Parse via shared `_parse_openssl_x509_text` helper.
-  - Reads do not elevate.
+  - Read verbs do not elevate.
 
 - [x] 15. Implement `list_certificates()`:
   - Backend dispatch via `_dispatch_certbot_list` /
     `_dispatch_openssl_list`.
-  - Reads do not elevate.
+  - Read verbs do not elevate.
 
 - [x] 16. Implement `export_certificate(alias, path,
   include_private_key=False)`:
@@ -134,7 +134,7 @@ Unchecked items (`[ ]`) identify out-of-scope or follow-up work.
 
 - [x] 37. `test_writes_elevate`.
 
-- [x] 38. `test_reads_never_elevate`.
+- [x] 38. `test_read_verbs_never_elevate`.
 
 - [x] 39. `test_failed_command_surfaces_stderr`.
 

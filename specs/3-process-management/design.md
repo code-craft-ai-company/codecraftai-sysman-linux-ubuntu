@@ -523,7 +523,7 @@ the PID stays alive longer than `t` seconds, the verb SHALL return
 
 **Validates: Requirement 8.3**
 
-### Property 23: Reads Never Elevate
+### Property 23: Read Verbs Never Elevate
 
 *For any* call to `list_processes`, `get_process`,
 `find_processes_by_name`, or `wait_for_process`, every runner
@@ -670,4 +670,4 @@ proc.kill_process_tree(pid=4242, signal="KILL")
 11. `test_set_process_priority_skipped_when_already_matches`
 12. `test_find_processes_by_name_parses_pgrep_output`
 13. `test_failed_command_returns_failed_or_raises_on_read`
-14. `test_reads_never_elevate`
+14. `test_read_verbs_never_elevate`

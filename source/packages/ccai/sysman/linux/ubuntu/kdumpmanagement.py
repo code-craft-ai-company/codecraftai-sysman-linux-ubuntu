@@ -36,9 +36,11 @@
     Elevation policy:
         Every write verb (``enable_kdump``, ``disable_kdump``,
         ``configure_kdump_target``, ``clear_old_dumps``) honours
-        ``config.elevated``.  Reads (``get_kdump_status``,
-        ``list_recent_dumps``, ``get_dump_info``) and idempotency
-        probes never elevate.
+        ``config.elevated``.  Read verbs (``get_kdump_status``,
+        ``list_recent_dumps``, ``get_dump_info``) never elevate.  The
+        defaults-file read a write verb rewrites from runs with the
+        write's elevation; the ``systemctl is-active`` /
+        ``is-enabled`` probes need no privilege and stay unelevated.
 
     Reboot semantics:
         Ubuntu's kdump-tools package re-arms the capture kernel on
@@ -63,6 +65,8 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
 
 
 _SYSTEMCTL = "systemctl"
@@ -614,14 +618,36 @@ class UbuntuKdumpManager(BaseFeatureManager):
 
         Writes (``enable_kdump``, ``disable_kdump``,
         ``configure_kdump_target``, ``clear_old_dumps``) honour
-        ``config.elevated`` and pass it through to the runner.  Reads
-        (``get_kdump_status``, ``list_recent_dumps``, ``get_dump_info``)
-        and idempotency probes always pass ``elevated=False``.
+        ``config.elevated`` and pass it through to the runner.  Read
+        verbs (``get_kdump_status``, ``list_recent_dumps``,
+        ``get_dump_info``) always pass ``elevated=False``; the
+        defaults-file read of a write verb runs with the write's
+        elevation.
     """
 
     result_class = UbuntuKdumpActionResult
     status_class = UbuntuKdumpActionStatus
     feature_name = "kdump-management"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuKdumpManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuKdumpManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
 
     # ------------------------------------------------------------------
     # Write verbs
@@ -652,7 +678,7 @@ class UbuntuKdumpManager(BaseFeatureManager):
             )
             return dry
 
-        defaults_text = self._read_defaults()
+        defaults_text = self._read_defaults(elevated=self._config.elevated)
         parsed = _parse_defaults_file(content=defaults_text)
         already_use = parsed.get(_USE_KDUMP_KEY, "").strip() == "1"
 
@@ -715,7 +741,7 @@ class UbuntuKdumpManager(BaseFeatureManager):
             )
             return dry
 
-        defaults_text = self._read_defaults()
+        defaults_text = self._read_defaults(elevated=self._config.elevated)
         parsed = _parse_defaults_file(content=defaults_text)
         already_disabled_in_defaults = (
             parsed.get(_USE_KDUMP_KEY, "").strip() == "0"
@@ -805,7 +831,7 @@ class UbuntuKdumpManager(BaseFeatureManager):
             )
             return dry
 
-        defaults_text = self._read_defaults()
+        defaults_text = self._read_defaults(elevated=self._config.elevated)
         parsed_existing = _parse_defaults_file(content=defaults_text)
         existing_kind = _deduce_target_kind(parsed=parsed_existing)
         existing_locator = _deduce_target_locator(
@@ -908,7 +934,7 @@ class UbuntuKdumpManager(BaseFeatureManager):
 
             :returns: The :class:`UbuntuKdumpStatus`.
         """
-        defaults_text = self._read_defaults()
+        defaults_text = self._read_defaults(elevated=False)
         parsed_defaults = _parse_defaults_file(content=defaults_text)
         use_kdump = parsed_defaults.get(_USE_KDUMP_KEY, "").strip() == "1"
 
@@ -1069,16 +1095,19 @@ class UbuntuKdumpManager(BaseFeatureManager):
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _read_defaults(self) -> str:
+    def _read_defaults(self, *, elevated: bool) -> str:
         """
-            Read the kdump-tools defaults file via ``cat``.  Reads
-            never elevate.
+            Read the kdump-tools defaults file via ``cat``.
+
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation when a write verb rewrites the
+                             file from this content.
 
             :returns: The file body, or an empty string when the file
                       is missing.
         """
         command = [_CAT, self._config.kdump_defaults]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval = ""
             return rtnval

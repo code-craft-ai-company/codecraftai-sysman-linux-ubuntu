@@ -154,11 +154,14 @@ class UbuntuRealmJoinSpec:
                               account name (``--computer-name=<name>``).
         :param ou_path: Optional Organizational Unit path for AD-style
                         realms (``--computer-ou=<ou>``).
-        :param domain_controller: Optional DC override
-                                  (``--membership-software=<host>`` is
-                                  not appropriate; ``realm`` selects DCs
-                                  via DNS SRV and ``--server`` is used
-                                  to pin a specific DC).
+        :param domain_controller: Optional domain controller host.
+                                  ``realm join`` has no ``--server``
+                                  option (realm(8)); when set, the
+                                  host name is passed as the
+                                  positional realm argument, from
+                                  which realmd discovers the domain.
+                                  ``realm`` is still used for the
+                                  joined-state check.
     """
     realm: str
     admin_user: str
@@ -638,10 +641,13 @@ class UbuntuIdentityManager(BaseFeatureManager):
         if spec.ou_path is not None:
             command.append("--computer-ou={}".format(spec.ou_path))
 
+        # realm(8): ``realm join [options] realm-name``, where the
+        # positional argument may be a domain or a domain controller
+        # host name; there is no ``--server`` option.
         if spec.domain_controller is not None:
-            command.append("--server={}".format(spec.domain_controller))
-
-        command.append(spec.realm)
+            command.append(spec.domain_controller)
+        else:
+            command.append(spec.realm)
         return command
 
     def _build_leave_argv(

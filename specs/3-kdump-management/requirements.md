@@ -236,8 +236,9 @@ on hosts that do not run as root.
 3. WHEN the verb is a read (`get_kdump_status`, `list_recent_dumps`,
    `get_dump_info`) THE SYSTEM SHALL never pass `elevated=True`,
    regardless of the config.
-4. Idempotency probes (the `cat` of the defaults file, `is-active`
-   / `is-enabled`) MUST never elevate.
+4. The `is-active` / `is-enabled` idempotency probes MUST never
+   elevate.  The `cat` of the defaults file a write verb rewrites
+   from SHALL run with the write's elevation (`config.elevated`).
 
 ---
 

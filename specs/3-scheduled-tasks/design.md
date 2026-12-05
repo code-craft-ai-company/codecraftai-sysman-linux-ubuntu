@@ -493,7 +493,7 @@ the failing step.
 
 **Validates: Requirements 9.3**
 
-### Property 27: Reads Do Not Elevate
+### Property 27: Read Verbs Do Not Elevate
 
 *For any* read (`get_task`, `list_tasks`), the runner is never invoked with `elevated=True`.
 

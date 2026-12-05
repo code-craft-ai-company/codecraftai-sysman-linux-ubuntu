@@ -555,7 +555,7 @@ def test_dry_run_short_circuits_set_persistent():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Read verbs never pass elevated=True, regardless of config.
     """
@@ -599,4 +599,57 @@ def test_failed_runtime_apply_surfaces_stderr():
     )
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal(result.stderr, "sysctl: permission denied")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: a failed drop-in read is not an empty drop-in (MYT-188)
+# ----------------------------------------------------------------------
+
+
+def test_set_persistent_fails_when_dropin_cannot_be_read():
+    """
+        When the drop-in exists but cannot be read, it is not replaced
+        by a file holding only the new parameter.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[
+        ("cat", "/etc/sysctl.d/99-ccai.conf")
+    ] = _fail(stderr="cat: /etc/sysctl.d/99-ccai.conf: Input/output error")
+    runner.results[("sysctl", "-n", "vm.swappiness")] = _ok(stdout="60\n")
+
+    manager = UbuntuKernelParameterManager(
+        runner=runner,
+        config=UbuntuKernelParameterManagerConfig(elevated=True),
+    )
+    result = manager.set_parameter(
+        name="vm.swappiness", value="10", persistent=True,
+    )
+
+    testbase.assert_equal(
+        result.status, UbuntuKernelParameterActionStatus.FAILED,
+    )
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_remove_persisted_fails_when_dropin_cannot_be_read():
+    """
+        remove_persisted_parameter does not report SKIPPED "absent"
+        for a drop-in it could not read.
+    """
+    runner = _MockCommandRunner()
+    runner.results[
+        ("cat", "/etc/sysctl.d/99-ccai.conf")
+    ] = _fail(stderr="cat: /etc/sysctl.d/99-ccai.conf: Input/output error")
+
+    manager = UbuntuKernelParameterManager(
+        runner=runner, config=UbuntuKernelParameterManagerConfig(),
+    )
+    result = manager.remove_persisted_parameter(name="vm.swappiness")
+
+    testbase.assert_equal(
+        result.status, UbuntuKernelParameterActionStatus.FAILED,
+    )
     return

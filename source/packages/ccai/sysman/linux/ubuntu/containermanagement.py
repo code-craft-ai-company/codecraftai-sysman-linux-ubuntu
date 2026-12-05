@@ -52,9 +52,12 @@
           id / name exists.
 
     Elevation policy:
-        Every write verb honours ``config.elevated``.  Reads
+        Every write verb honours ``config.elevated``.  Read verbs
         (``list_images``, ``list_containers``, ``inspect_container``,
-        ``get_container_logs``, all idempotency probes) never elevate.
+        ``get_container_logs``) never elevate.  The idempotency probes
+        of a write verb (``images --filter``, ``inspect``) run with the
+        write's elevation, so they ask the same engine socket / store
+        the write will change.
         Docker on Ubuntu typically runs as a daemon owned by the
         ``docker`` group; users in that group invoke ``docker`` without
         sudo.  Rootless Podman likewise needs no elevation.  The
@@ -480,7 +483,7 @@ class UbuntuContainerManager(BaseFeatureManager):
             :returns: The :class:`UbuntuContainerInfo`, or ``None``
                       when no container of that id / name exists.
         """
-        record = self._inspect_raw(target=container_id)
+        record = self._inspect_raw(target=container_id, elevated=False)
         if record is None:
             rtnval: Optional[UbuntuContainerInfo] = None
             return rtnval
@@ -562,7 +565,9 @@ class UbuntuContainerManager(BaseFeatureManager):
 
         force = self._typed_config().force_pull
         if not force:
-            already_present = self._image_present(ref=ref)
+            already_present = self._image_present(
+                ref=ref, elevated=self._config.elevated,
+            )
             if already_present:
                 skipped = self._build_result(
                     status=UbuntuContainerActionStatus.SKIPPED,
@@ -607,7 +612,9 @@ class UbuntuContainerManager(BaseFeatureManager):
             )
             return dry
 
-        already_present = self._image_present(ref=ref)
+        already_present = self._image_present(
+            ref=ref, elevated=self._config.elevated,
+        )
         if not already_present:
             skipped = self._build_result(
                 status=UbuntuContainerActionStatus.SKIPPED,
@@ -665,7 +672,9 @@ class UbuntuContainerManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._inspect_raw(target=spec.name)
+        existing = self._inspect_raw(
+            target=spec.name, elevated=self._config.elevated,
+        )
         if existing is not None:
             existing_image = _extract_image_from_inspect(record=existing)
             if existing_image == spec.image:
@@ -724,7 +733,9 @@ class UbuntuContainerManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._inspect_raw(target=container_id)
+        existing = self._inspect_raw(
+            target=container_id, elevated=self._config.elevated,
+        )
         if existing is not None:
             running = _extract_running(record=existing)
             if running:
@@ -783,7 +794,9 @@ class UbuntuContainerManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._inspect_raw(target=container_id)
+        existing = self._inspect_raw(
+            target=container_id, elevated=self._config.elevated,
+        )
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuContainerActionStatus.SKIPPED,
@@ -846,7 +859,9 @@ class UbuntuContainerManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._inspect_raw(target=container_id)
+        existing = self._inspect_raw(
+            target=container_id, elevated=self._config.elevated,
+        )
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuContainerActionStatus.SKIPPED,
@@ -951,11 +966,15 @@ class UbuntuContainerManager(BaseFeatureManager):
             rtnval = _DOCKER
         return rtnval
 
-    def _image_present(self, *, ref: str) -> bool:
+    def _image_present(self, *, ref: str, elevated: bool) -> bool:
         """
             Probe ``<engine> images --filter 'reference=<ref>'
             --format '{{json .}}'`` and return True when at least one
             row comes back.
+
+            :param ref: The image reference.
+            :param elevated: The elevation of the write the probe
+                             feeds.
         """
         engine_binary = self._engine_binary()
         filter_token = "reference={}".format(ref)
@@ -964,7 +983,7 @@ class UbuntuContainerManager(BaseFeatureManager):
             "--filter", filter_token,
             "--format", "{{json .}}",
         ]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval = False
             return rtnval
@@ -972,7 +991,12 @@ class UbuntuContainerManager(BaseFeatureManager):
         rtnval = len(stripped) > 0
         return rtnval
 
-    def _inspect_raw(self, *, target: str) -> Optional[dict]:
+    def _inspect_raw(
+        self,
+        *,
+        target: str,
+        elevated: bool,
+    ) -> Optional[dict]:
         """
             Run ``<engine> inspect <target>`` and return the first
             element of the JSON-array response, or ``None`` when the
@@ -982,10 +1006,14 @@ class UbuntuContainerManager(BaseFeatureManager):
             callers can treat absence and engine-error uniformly.  A
             stricter mode that raises :class:`UbuntuContainerQueryError`
             is reserved for a follow-up.
+
+            :param target: Container id or name.
+            :param elevated: ``False`` for the read verb; the write's
+                             elevation when the probe feeds a write.
         """
         engine_binary = self._engine_binary()
         command = [engine_binary, "inspect", target]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval: Optional[dict] = None
             return rtnval

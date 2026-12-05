@@ -394,6 +394,9 @@ class UbuntuProcessManager(BaseFeatureManager):
             :attr:`UbuntuProcessManagerConfig.wait_poll_interval_seconds`
             cadence.  ``kill -0`` is a signal-zero "test" that returns
             exit code 0 when the PID is alive and 1 when it is gone.
+            It also returns 1, with ``Operation not permitted``, for a
+            live process owned by another user; that answer means the
+            process is still running and the wait goes on.
 
             :param pid: Target process ID.
             :param timeout_seconds: Maximum wait in wall-clock seconds.
@@ -412,7 +415,11 @@ class UbuntuProcessManager(BaseFeatureManager):
                 list(probe_command), elevated=False,
             )
 
-            if probe_result.exit_code != 0:
+            process_gone = (
+                probe_result.exit_code != 0
+                and not _kill_probe_was_denied(run_result=probe_result)
+            )
+            if process_gone:
                 rtnval = UbuntuProcessWaitResult(
                     pid=pid, exit_code=None, timed_out=False,
                 )
@@ -763,6 +770,24 @@ class UbuntuProcessManager(BaseFeatureManager):
 # ----------------------------------------------------------------------
 # Module-level helpers
 # ----------------------------------------------------------------------
+
+
+def _kill_probe_was_denied(*, run_result) -> bool:
+    """
+        Tell whether a failed ``kill -0 <pid>`` failed because the
+        caller may not signal the process (``EPERM``).  The process is
+        alive in that case; only ``No such process`` means it is gone.
+
+        :param run_result: The probe's ``RunResult``.
+
+        :returns: True when the diagnostic reports a permission
+                  failure.
+    """
+    stderr_text = (run_result.stderr or "").lower()
+    rtnval = (
+        "not permitted" in stderr_text or "permission denied" in stderr_text
+    )
+    return rtnval
 
 
 def _parse_ps_output(*, stdout: str) -> list:

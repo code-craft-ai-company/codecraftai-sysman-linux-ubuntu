@@ -349,8 +349,10 @@ on a standard system where the process does not run as root.
    `elevated=True` to the command runner for all write operations (create_user,
    delete_user, modify_user, set_password, lock_account, unlock_account, create_group,
    delete_group, add_to_group, remove_from_group).
-2. WHEN performing read-only operations (get_user, list_users, get_group, list_groups)
-   THE SYSTEM SHALL NOT pass `elevated=True`, regardless of configuration.
+2. WHEN performing read verbs (get_user, list_users, get_group, list_groups)
+   THE SYSTEM SHALL NOT pass `elevated=True`, regardless of configuration (read verbs
+   never elevate).  The `passwd -S` lock probe of lock_account / unlock_account SHALL
+   run with the write's elevation (`config.elevated`).
 3. WHEN the system is running as root THE SYSTEM SHALL NOT pass `elevated=True`.
 4. WHEN the elevation configuration is not set THE SYSTEM SHALL default to no elevation
    and allow the command runner to surface the resulting permission error as a

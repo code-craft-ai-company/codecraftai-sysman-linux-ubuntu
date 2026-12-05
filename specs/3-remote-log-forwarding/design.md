@@ -381,7 +381,7 @@ the renderer itself only emits rsyslog-syntax drop-ins.
 3. **Best-effort cleanup.** `remove_forwarder` deletes the
    `.disabled` shadow when present so the listing parser
    stops reporting the forwarder.
-4. **Reads never elevate.** Every parsing path goes through
+4. **Read verbs never elevate.** Every parsing path goes through
    `cat`, `ls`, or `test -e` without `elevated=True`.
 5. **Probe never raises.** `test_forwarder` wraps every failure
    in the result record.

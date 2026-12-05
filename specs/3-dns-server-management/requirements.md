@@ -260,7 +260,8 @@ verb to honour dry-run and to elevate predictably.
    return `UbuntuDnsActionResult(status=FAILED,
    exit_code=<code>, stderr=<captured>)` without raising.
 4. THE SYSTEM SHALL never elevate read verbs (`list_zones`,
-   `list_records`, `get_zone_status`).
+   `list_records`, `get_zone_status`).  The `cat` of a file a write
+   verb rewrites from SHALL run with the write's elevation.
 
 ---
 

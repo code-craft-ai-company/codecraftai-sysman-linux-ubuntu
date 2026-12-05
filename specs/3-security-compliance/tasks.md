@@ -130,7 +130,7 @@ items (`[ ]`) identify remaining work.
 - [x] 44. `test_set_baseline_writes_json_via_tee`
 - [x] 45. `test_set_baseline_skipped_when_content_matches`
 - [x] 46. `test_set_baseline_dry_run_short_circuits`
-- [x] 47. `test_reads_never_elevate`
+- [x] 47. `test_read_verbs_never_elevate`
 - [x] 48. `test_writes_pass_elevated_when_configured`
 
 ## Tests — Gaps

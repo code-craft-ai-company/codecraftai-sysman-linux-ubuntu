@@ -1501,15 +1501,74 @@ def _parse_show_output(*, stdout: str) -> dict:
     return rtnval
 
 
+# Microseconds per unit of a systemd time span, as ``systemctl show``
+# prints ``...USec`` properties (``500ms``, ``1.5s``, ``1min 30s``).
+_TIME_SPAN_UNIT_USEC = {
+    "": 1,
+    "us": 1,
+    "usec": 1,
+    "\u00b5s": 1,
+    "\u03bcs": 1,
+    "ms": 1000,
+    "msec": 1000,
+    "s": 1000000,
+    "sec": 1000000,
+    "min": 60 * 1000000,
+    "m": 60 * 1000000,
+    "h": 3600 * 1000000,
+    "hr": 3600 * 1000000,
+}
+
+_TIME_SPAN_COMPONENT_PATTERN = re.compile(
+    r"^([0-9]+(?:\.[0-9]+)?)([A-Za-z\u00b5\u03bc]*)$"
+)
+
+
+def _parse_time_span_usec(*, raw: str) -> Optional[float]:
+    """
+        Convert a systemd time span to microseconds.
+
+        ``systemctl show`` formats every ``...USec`` property as a
+        time span: one or more space-separated ``<number><unit>``
+        components (``500ms``, ``1.5s``, ``1min 30s``).  A bare number
+        is taken as microseconds.
+
+        :param raw: The time span text.
+
+        :returns: The span in microseconds, or ``None`` when any
+                  component does not parse.
+    """
+    components = raw.split()
+    if len(components) == 0:
+        rtnval: Optional[float] = None
+        return rtnval
+
+    total = 0.0
+    for component in components:
+        match = _TIME_SPAN_COMPONENT_PATTERN.match(component)
+        if match is None:
+            rtnval = None
+            return rtnval
+        unit = match.group(2)
+        if unit not in _TIME_SPAN_UNIT_USEC:
+            rtnval = None
+            return rtnval
+        total = total + float(match.group(1)) * _TIME_SPAN_UNIT_USEC[unit]
+
+    rtnval = total
+    return rtnval
+
+
 def _parse_cpu_quota(*, raw: str) -> Optional[int]:
     """
         Convert systemd's ``CPUQuotaPerSecUSec`` value to a
         percent (relative to one core).
 
-        ``CPUQuotaPerSecUSec`` is reported as the number of
-        microseconds of CPU time allowed per real second.  A
-        50% quota is reported as ``500000us`` (or simply
-        ``500000``); ``infinity`` means unlimited.
+        ``CPUQuotaPerSecUSec`` is the CPU time allowed per real
+        second.  ``systemctl show`` prints it as a time span, so a
+        50% quota reads ``500ms`` and 150% reads ``1.5s``; the raw
+        microsecond forms ``500000us`` and ``500000`` are accepted as
+        well.  ``infinity`` means unlimited.
 
         :param raw: The raw value from ``systemctl show``.
 
@@ -1528,15 +1587,8 @@ def _parse_cpu_quota(*, raw: str) -> Optional[int]:
         rtnval = None
         return rtnval
 
-    # Strip the optional ``us`` suffix.
-    if candidate.endswith("us"):
-        numeric_part = candidate[:-2]
-    else:
-        numeric_part = candidate
-
-    try:
-        usec = int(numeric_part)
-    except ValueError:
+    usec = _parse_time_span_usec(raw=candidate)
+    if usec is None:
         rtnval = None
         return rtnval
 

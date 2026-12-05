@@ -67,9 +67,10 @@
 
 - [ ] Implement `get_auth_config(subsystem)`. Resolve basename;
   invoke `cat`; raise on stderr "No such file"; parse.
-- [ ] Implement `list_auth_methods()`. Run
-  `pam-auth-update --list`; merge with `ls -1` of the configs
-  directory; parse each profile file for description.
+- [ ] Implement `list_auth_methods()`. `ls -1` the configs
+  directory; parse each profile file for description and modules;
+  report a profile enabled when its modules appear in the
+  `/etc/pam.d/common-*` files (`pam-auth-update` has no `--list`).
 - [ ] Implement `validate_auth_config(subsystem)`. Re-parse and
   walk for structural errors.
 
@@ -126,7 +127,7 @@
 - [ ] `test_validate_auth_config_returns_result`.
 - [ ] `test_validate_auth_config_flags_unrecognised_module_type`.
 - [ ] `test_writes_elevate`.
-- [ ] `test_reads_never_elevate`.
+- [ ] `test_read_verbs_never_elevate`.
 - [ ] `test_failed_command_surfaces_stderr`.
 - [ ] `test_pam_stack_parser_handles_includes`.
 - [ ] `test_pam_stack_parser_handles_bracketed_control`.

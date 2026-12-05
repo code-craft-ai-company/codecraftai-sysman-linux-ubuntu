@@ -415,7 +415,7 @@ source/testroots/testbase/
 | 3 | `test_remove_trusted_cert_skipped_when_absent` |
 | 4 | `test_update_trust_store_invokes_update_ca_certificates` |
 | 5 | `test_add_trusted_cert_dry_run_short_circuits` |
-| 6 | `test_writes_pass_elevated_true_for_system_store`, `test_user_store_writes_do_not_elevate`, `test_reads_never_elevate` |
+| 6 | `test_writes_pass_elevated_true_for_system_store`, `test_user_store_writes_do_not_elevate`, `test_read_verbs_never_elevate` |
 | 7 | covered indirectly via `test_remove_trusted_cert_invokes_rm` (passes the canonical form) and via the helper `_normalize_fingerprint` symmetry |
 | 8 | `test_unsupported_store_returns_failed`, `test_unsupported_store_in_list_raises` |
 | 9 | covered by `test_add_trusted_cert_invokes_tee` (basename `foo.pem` -> destination `foo.crt`) |

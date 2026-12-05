@@ -77,7 +77,7 @@ emitting events tagged with that key.
 
 1. WHEN the coordinator calls `remove_rule(rule_id)` and a runtime
    rule whose `-k` key equals `rule_id` is present THE SYSTEM SHALL
-   dispatch `auditctl -d -k <rule_id>` through the runner.
+   dispatch `auditctl -D -k <rule_id>` (delete by key, auditctl(8)) through the runner.
 2. WHEN no runtime rule and no drop-in line carries `rule_id` THE
    SYSTEM SHALL return `status=SKIPPED` without dispatching the
    runner.
@@ -257,8 +257,11 @@ all succeed.
    `enable_auditing`, and `disable_auditing` step (runtime
    invocation, persistence write, augenrules reload, systemctl
    toggle).
-2. WHEN performing reads (`list_rules`, `get_audit_status`,
-   `search_events`) THE SYSTEM SHALL NOT pass `elevated=True`.
+2. WHEN performing read verbs (`list_rules`, `get_audit_status`,
+   `search_events`) THE SYSTEM SHALL NOT pass `elevated=True` (read
+   verbs never elevate).  The probes a write verb runs before writing
+   (`auditctl -l`, `auditctl -s`, the drop-in `cat`) SHALL run with
+   the write's elevation (`config.elevated`).
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on
    every path.
 4. WHEN a non-root runner hits a permission denial during a read

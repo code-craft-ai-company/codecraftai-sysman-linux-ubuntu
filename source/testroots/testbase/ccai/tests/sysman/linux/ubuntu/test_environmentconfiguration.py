@@ -500,7 +500,7 @@ def test_unset_user_env_rewrites_block():
 # ----------------------------------------------------------------------
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         get_system_env / list_system_env never pass elevated=True.
     """
@@ -561,4 +561,150 @@ def test_failed_runner_surfaces_stderr_on_set_system_env():
     testbase.assert_equal(result.status, UbuntuEnvActionStatus.FAILED)
     testbase.assert_equal(result.message, "environment_file_write_failed")
     testbase.assert_equal(result.stderr, "tee: permission denied")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: shell-literal values, name validation and failed reads
+# (MYT-245, MYT-188)
+# ----------------------------------------------------------------------
+
+
+def test_set_system_env_escapes_shell_expansion_in_the_profile_drop_in():
+    """
+        ``$`` and backticks are escaped in the shell-sourced drop-in,
+        so the value is stored literally and nothing runs at login.
+        /etc/environment (read by pam_env, not a shell) keeps its form.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", "/etc/environment")] = _fail()
+    runner.results[("cat", "/etc/profile.d/ccai.sh")] = _fail()
+
+    manager = UbuntuEnvironmentConfigurationManager(
+        runner=runner,
+        config=UbuntuEnvironmentManagerConfig(elevated=True),
+    )
+    result = manager.set_system_env(
+        name="DB_PASSWORD", value="pa$$w0rd`id`$(id)",
+    )
+
+    testbase.assert_equal(result.status, UbuntuEnvActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    by_path = {c["args"][1]: c for c in tee_calls}
+    testbase.assert_equal(
+        by_path["/etc/profile.d/ccai.sh"]["stdin"],
+        '#!/usr/bin/env bash\n'
+        'export DB_PASSWORD="pa\\$\\$w0rd\\`id\\`\\$(id)"\n',
+    )
+    testbase.assert_equal(
+        by_path["/etc/environment"]["stdin"],
+        'DB_PASSWORD="pa$$w0rd`id`$(id)"\n',
+    )
+    return
+
+
+def test_set_system_env_is_skipped_for_an_escaped_value_already_set():
+    """
+        The escaped form round-trips: setting the same value again
+        over the file the manager wrote is SKIPPED.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", "/etc/environment")] = _ok(
+        stdout='TOKEN="a$b"\n',
+    )
+    runner.results[("cat", "/etc/profile.d/ccai.sh")] = _ok(
+        stdout='#!/usr/bin/env bash\nexport TOKEN="a\\$b"\n',
+    )
+
+    manager = UbuntuEnvironmentConfigurationManager(
+        runner=runner,
+        config=UbuntuEnvironmentManagerConfig(elevated=True),
+    )
+    result = manager.set_system_env(name="TOKEN", value="a$b")
+
+    testbase.assert_equal(result.status, UbuntuEnvActionStatus.SKIPPED)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_set_user_env_escapes_shell_expansion():
+    """
+        The user-profile block gets the same literal rendering.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("getent", "passwd", "appuser")] = _passwd_row(
+        user="appuser", home="/home/appuser",
+    )
+    runner.results[("cat", "/home/appuser/.profile")] = _fail()
+
+    manager = UbuntuEnvironmentConfigurationManager(
+        runner=runner,
+        config=UbuntuEnvironmentManagerConfig(elevated=True),
+    )
+    result = manager.set_user_env(
+        user="appuser", name="GREETING", value='say "$HOME"',
+    )
+
+    testbase.assert_equal(result.status, UbuntuEnvActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        (
+            "# --- ccai env start ---\n"
+            'export GREETING="say \\"\\$HOME\\""\n'
+            "# --- ccai env end ---\n"
+        ),
+    )
+    return
+
+
+def test_set_system_env_rejects_a_bad_name_or_a_multi_line_value():
+    """
+        A name that is not a shell identifier, or a value with a line
+        break, is refused before the runner is called.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    manager = UbuntuEnvironmentConfigurationManager(
+        runner=runner,
+        config=UbuntuEnvironmentManagerConfig(elevated=True),
+    )
+
+    bad_name = manager.set_system_env(name="X; rm -rf /", value="1")
+    bad_value = manager.set_system_env(name="X", value="1\nexport Y=2")
+
+    testbase.assert_equal(bad_name.status, UbuntuEnvActionStatus.FAILED)
+    testbase.assert_equal(bad_value.status, UbuntuEnvActionStatus.FAILED)
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_set_user_env_fails_when_profile_cannot_be_read():
+    """
+        A profile that exists but cannot be read is not replaced by a
+        file holding only the managed block.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("getent", "passwd", "appuser")] = _passwd_row(
+        user="appuser", home="/home/appuser",
+    )
+    runner.results[("cat", "/home/appuser/.profile")] = _fail(
+        stderr="cat: /home/appuser/.profile: Permission denied",
+    )
+
+    manager = UbuntuEnvironmentConfigurationManager(
+        runner=runner,
+        config=UbuntuEnvironmentManagerConfig(elevated=True),
+    )
+    result = manager.set_user_env(
+        user="appuser", name="NODE_ENV", value="production",
+    )
+
+    testbase.assert_equal(result.status, UbuntuEnvActionStatus.FAILED)
+    testbase.assert_equal(
+        result.command, ["cat", "/home/appuser/.profile"],
+    )
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
     return

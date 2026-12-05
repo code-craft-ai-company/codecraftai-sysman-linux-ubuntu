@@ -118,7 +118,7 @@ The feature works identically whether commands execute locally (via
 |------|-------------------|-------------------|
 | `request_certificate` (non-self-signed) | `certbot certonly --non-interactive --agree-tos --email <e> -d <cn> [-d <san>] (--webroot -w <wr> \| --standalone) --cert-name <alias>` | `openssl req -newkey <alg>:<bits> -nodes -keyout <k> -out <csr> -subj '<s>'` |
 | `request_certificate` (self-signed forced) | falls through to OPENSSL branch | `openssl x509 -req -days <n> -in <csr> -signkey <k> -out <cert>` |
-| `renew_certificate` | `certbot renew --cert-name <alias> --non-interactive` | regenerate self-signed cert against existing key+CSR |
+| `renew_certificate` | `certbot renew --cert-name <alias> --non-interactive` | regenerate self-signed cert against existing key+CSR (`openssl x509 -req ... -copy_extensions copy`, keeping the CSR's SANs) |
 | `revoke_certificate` | `certbot revoke --cert-name <alias> --non-interactive [--reason <r>]` | FAILED with detail "OPENSSL backend has no CRL" |
 | `get_certificate` | shared `openssl x509 -text` parse on the resolved path | shared `openssl x509 -text` parse |
 | `list_certificates` | `certbot certificates` parse | enumerate `cert_dir`, `openssl x509 -text` per file |
@@ -285,8 +285,8 @@ already byte-matches the source, the runner SHALL NOT receive a
 *For any* call to `get_certificate` or `list_certificates`,
 fingerprint computation SHALL be performed in pure Python on the
 PEM bytes; only the auxiliary metadata (subject, issuer, validity,
-key info, SANs) SHALL be delegated to `openssl x509 -text`.  Reads
-SHALL NOT elevate.
+key info, SANs) SHALL be delegated to `openssl x509 -text`.  Read
+verbs SHALL NOT elevate.
 
 **Validates: Requirements 4.1, 4.5, 5.5**
 
@@ -444,7 +444,7 @@ source/testroots/testbase/
 | 3 | `test_import_certificate_skipped_when_fingerprint_present` |
 | 4 | `test_request_certificate_skipped_when_present_and_not_near_expiry`, `test_renew_certificate_skipped_when_not_near_expiry` |
 | 5 | `test_request_certificate_dry_run_short_circuits` |
-| 6 | `test_writes_elevate`, `test_reads_never_elevate` |
+| 6 | `test_writes_elevate`, `test_read_verbs_never_elevate` |
 | 7 | covered by `test_passphrase_redacted_in_recorded_command` (sister batch on Windows) |
 | 8 | `test_export_certificate_skipped_when_byte_matches` |
 | 9 | `test_get_certificate_parses_x509_output`, `test_list_certificates_returns_all` |

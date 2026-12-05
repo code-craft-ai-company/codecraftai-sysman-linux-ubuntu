@@ -349,7 +349,7 @@ returns pre-seeded `RunResult` values keyed by argv tuple. No live
   `lc_overrides` formatting and X11 second-phase dispatch.
 * Idempotency: each write skips when its probe matches.
 * Dry-run: each write returns `DRY_RUN` without invoking the runner.
-* Elevation: writes elevate when configured; reads never elevate.
+* Elevation: writes elevate when configured; read verbs never elevate.
 * Failure surface: non-zero writes produce `FAILED` with stderr;
   non-zero reads raise `UbuntuLocalizationQueryError`.
 

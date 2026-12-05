@@ -245,7 +245,7 @@ stdout, stderr, command) and adds:
 
 ### `remove_rule(rule_id)`
 
-1. Build `["auditctl", "-d", "-k", rule_id]`.
+1. Build `["auditctl", "-D", "-k", rule_id]` (`-D` takes a key; `-d` needs the exact rule).
 2. **Dry-run guard:** when `config.dry_run` is True, return
    `DRY_RUN`.
 3. **Idempotency guard:** when no runtime rule's key matches and the
@@ -315,8 +315,9 @@ Both verbs share the same shape:
 | `enable_auditing` | `auditctl -s` | `enabled` is True and `pid` is non-zero. |
 | `disable_auditing` | `auditctl -s` | `enabled` is False and `pid` is zero. |
 
-All idempotency probes run under `elevated=False`, matching the
-contract invariant that reads do not elevate.  The probes are
+The idempotency probes feed a write, so they run with the write's
+elevation (`config.elevated`): `auditctl -l`, `auditctl -s` and the
+rules.d drop-in are root-only.  Read verbs do not elevate.  The probes are
 wrapped in `_safe_*` helpers that swallow `UbuntuAuditQueryError`
 so that probe failure falls through to attempting the operation
 (rather than masking it as a no-op).
@@ -352,7 +353,7 @@ manager surfaces the failure but does not crash the call chain.
 | Operation | `elevated` |
 |---|---|
 | `auditctl <add-rule-argv>` | `config.elevated` |
-| `auditctl -d -k <key>` | `config.elevated` |
+| `auditctl -D -k <key>` | `config.elevated` |
 | `auditctl -e {0,1}` | `config.elevated` |
 | `tee <drop-in>` | `config.elevated` |
 | `augenrules --load` | `config.elevated` |
@@ -362,7 +363,7 @@ manager surfaces the failure but does not crash the call chain.
 | `ausearch …` | `False` |
 | `cat <drop-in>` | `False` |
 
-Reads never elevate.  Writes elevate when the config opts in.
+Read verbs never elevate.  Writes elevate when the config opts in.
 This mirrors the contract's two-pillar elevation policy.
 
 ---
@@ -460,7 +461,7 @@ Coverage targets:
 4. Each read verb parses representative output.
 5. Persistent writes append to the drop-in and reload via
    `augenrules`.
-6. Writes elevate when configured; reads never elevate.
+6. Writes elevate when configured; read verbs never elevate.
 7. Failed runner exits surface as `FAILED` results with stderr
    intact.
 8. Pure-function tests cover the renderer and the parsers in

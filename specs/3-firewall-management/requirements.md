@@ -222,8 +222,8 @@ what changes are needed without taking any action.
 3. WHEN `zone` is not `"default"` THE SYSTEM SHALL raise a `UbuntuFirewallQueryError`
    explaining that ufw supports only the `"default"` zone.
 4. WHEN `ufw status verbose` fails with a permission error THE SYSTEM SHALL raise a
-   `UbuntuFirewallQueryError` carrying the exit code and stderr (reads do NOT elevate
-   per contract, so non-root invocations may observe this).
+   `UbuntuFirewallQueryError` carrying the exit code and stderr (read verbs do NOT
+   elevate, so non-root invocations may observe this).
 
 ---
 
@@ -274,10 +274,14 @@ where the process does not run as root.
 1. WHEN the system is configured with `elevated=True` THE SYSTEM SHALL pass
    `elevated=True` to the command runner for all write operations (add/remove service,
    port, rich rule, set default zone, reload).
-2. WHEN performing read-only operations (query zone, list all zones, get state) THE
-   SYSTEM SHALL NOT pass `elevated=True`, regardless of config.
-3. WHEN the system is running as root THE SYSTEM SHALL NOT pass `elevated=True`.
-4. WHEN the elevation configuration is not set THE SYSTEM SHALL default to no elevation
+2. WHEN performing read verbs (query zone, list all zones, get state) THE
+   SYSTEM SHALL NOT pass `elevated=True`, regardless of config (read verbs never
+   elevate).
+3. WHEN a write verb runs its `ufw status verbose` idempotency probe THE SYSTEM SHALL
+   run the probe with the write's elevation (`config.elevated`), because ufw refuses to
+   run for a non-root user.
+4. WHEN the system is running as root THE SYSTEM SHALL NOT pass `elevated=True`.
+5. WHEN the elevation configuration is not set THE SYSTEM SHALL default to no elevation
    and allow the command runner to surface the resulting permission error as a
    `UbuntuFirewallActionResult` with `status=FAILED` for writes or as a
    `UbuntuFirewallQueryError` for reads.

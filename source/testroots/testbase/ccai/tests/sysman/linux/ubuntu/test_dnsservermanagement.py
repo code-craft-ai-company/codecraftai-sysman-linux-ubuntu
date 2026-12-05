@@ -458,6 +458,37 @@ def test_add_record_invokes_rndc():
     return
 
 
+def test_zone_file_read_of_a_write_runs_with_the_write_elevation():
+    """
+        add_record rewrites the zone file from the content it read, so
+        the read runs with the write's elevation; without elevation
+        configured it stays unelevated.
+    """
+    zone_file = "/etc/bind/zones/db.example.com"
+    for elevated in (True, False):
+        runner = _MockCommandRunner()
+        runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+        _seed_cat(
+            runner,
+            path=zone_file,
+            body=_render_initial_zone_file(name="example.com"),
+        )
+        config = UbuntuDnsManagerConfig(elevated=elevated)
+        manager = UbuntuDnsServerManager(runner=runner, config=config)
+
+        manager.add_record(
+            zone="example.com",
+            record=UbuntuDnsRecordSpec(
+                name="www", record_type="A", value="203.0.113.5", ttl=300,
+            ),
+        )
+
+        reads = [c for c in runner.calls if c["args"] == ["cat", zone_file]]
+        testbase.assert_true(len(reads) >= 1)
+        testbase.assert_equal(reads[0]["elevated"], elevated)
+    return
+
+
 def test_add_record_skipped_when_present():
     """
         add_record returns SKIPPED when an identical record is
@@ -702,10 +733,11 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Reads (``cat``, ``test -e``, ``named-checkconf -p``,
-        ``rndc zonestatus``) never elevate.
+        Read verbs (``list_zones``, ``list_records``,
+        ``get_zone_status``: ``cat``, ``test -e``,
+        ``named-checkconf -p``, ``rndc zonestatus``) never elevate.
     """
     runner = _MockCommandRunner()
     runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
@@ -903,4 +935,148 @@ def test_bump_soa_serial_increments_when_today():
     )
     new_body = _bump_soa_serial(content=body)
     testbase.assert_equal("9999999999" in new_body, False)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: zone seeding, rollback and value validation
+# (MYT-185, MYT-246)
+# ----------------------------------------------------------------------
+
+
+def test_initial_zone_file_gives_the_name_server_an_address():
+    """
+        The seeded NS target has an address record, without which
+        named-checkzone refuses the zone.
+    """
+    default_body = _render_initial_zone_file(name="example.com")
+    default_records = _parse_zone_records(content=default_body)
+    default_addresses = [
+        (entry.record_type, entry.value) for entry in default_records
+        if entry.name == "ns1"
+    ]
+    testbase.assert_equal(default_addresses, [("A", "127.0.0.1")])
+
+    v6_body = _render_initial_zone_file(
+        name="example.com", name_server_address="2001:db8::53",
+    )
+    v6_records = _parse_zone_records(content=v6_body)
+    v6_addresses = [
+        (entry.record_type, entry.value) for entry in v6_records
+        if entry.name == "ns1"
+    ]
+    testbase.assert_equal(v6_addresses, [("AAAA", "2001:db8::53")])
+    return
+
+
+def test_add_zone_rolls_back_when_validation_fails():
+    """
+        When named-checkzone rejects the new zone, named.conf.local
+        gets its previous content back and the new zone file is
+        removed, so a later add_zone is not SKIPPED.
+    """
+    runner = _MockCommandRunner()
+    zone_file_path = "/etc/bind/zones/db.example.com"
+    _seed_cat(
+        runner, path="/etc/bind/named.conf.local", body="// local\n",
+    )
+    _seed_test_dash_e(runner, path=zone_file_path, exists=False)
+    runner.results[
+        ("named-checkzone", "example.com", zone_file_path)
+    ] = RunResult(exit_code=1, stdout="", stderr="zone not loaded")
+
+    manager = UbuntuDnsServerManager(
+        runner=runner, config=UbuntuDnsManagerConfig(elevated=True),
+    )
+    spec = UbuntuDnsZoneSpec(name="example.com")
+    result = manager.add_zone(name="example.com", spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuDnsActionStatus.FAILED)
+    testbase.assert_true("zone not loaded" in result.message)
+
+    conf_writes = [
+        call for call in runner.calls
+        if call["args"] == ["tee", "/etc/bind/named.conf.local"]
+    ]
+    testbase.assert_equal(len(conf_writes), 2)
+    testbase.assert_equal(conf_writes[-1]["stdin"], "// local\n")
+    rm_calls = [
+        call for call in runner.calls
+        if call["args"] == ["rm", "-f", zone_file_path]
+    ]
+    testbase.assert_equal(len(rm_calls), 1)
+    testbase.assert_equal(rm_calls[0]["elevated"], True)
+    rndc_calls = [
+        call for call in runner.calls
+        if call["args"] == ["rndc", "reconfig"]
+    ]
+    testbase.assert_equal(len(rndc_calls), 0)
+    return
+
+
+def test_add_zone_fails_when_named_conf_local_cannot_be_read():
+    """
+        A read of named.conf.local that fails for a reason other than
+        a missing file stops the verb before anything is written.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", "/etc/bind/named.conf.local")] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="cat: /etc/bind/named.conf.local: Permission denied",
+    )
+
+    manager = UbuntuDnsServerManager(
+        runner=runner, config=UbuntuDnsManagerConfig(elevated=True),
+    )
+    spec = UbuntuDnsZoneSpec(name="example.com")
+    result = manager.add_zone(name="example.com", spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuDnsActionStatus.FAILED)
+    tee_calls = [
+        call for call in runner.calls if call["args"][0] == "tee"
+    ]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_zone_name_with_a_path_separator_is_rejected():
+    """
+        A zone name is used as a file name; one that would leave the
+        zone directory is refused before the runner is called.
+    """
+    runner = _MockCommandRunner()
+    manager = UbuntuDnsServerManager(
+        runner=runner, config=UbuntuDnsManagerConfig(elevated=True),
+    )
+    bad_name = "../../cron.d/job"
+    spec = UbuntuDnsZoneSpec(name=bad_name)
+
+    added = manager.add_zone(name=bad_name, spec=spec)
+    removed = manager.remove_zone(name=bad_name)
+
+    testbase.assert_equal(added.status, UbuntuDnsActionStatus.FAILED)
+    testbase.assert_equal(removed.status, UbuntuDnsActionStatus.FAILED)
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_add_record_rejects_a_value_with_a_line_break():
+    """
+        A record value carrying a line break would add a record of
+        its own; it is refused before the runner is called.
+    """
+    runner = _MockCommandRunner()
+    manager = UbuntuDnsServerManager(
+        runner=runner, config=UbuntuDnsManagerConfig(elevated=True),
+    )
+    record = UbuntuDnsRecordSpec(
+        name="www",
+        record_type="A",
+        value="203.0.113.5\nmail IN A 198.51.100.7",
+    )
+    result = manager.add_record(zone="example.com", record=record)
+
+    testbase.assert_equal(result.status, UbuntuDnsActionStatus.FAILED)
+    testbase.assert_equal(runner.calls, [])
     return

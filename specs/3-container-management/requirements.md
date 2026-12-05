@@ -321,8 +321,11 @@ hard-code an engine.
    `elevated=True` to the runner for every write verb (`pull_image`,
    `remove_image`, `create_container`, `start_container`,
    `stop_container`, `remove_container`, `exec_in_container`).
-4. WHEN performing read-only operations (`list_images`,
-   `list_containers`, `inspect_container`, `get_container_logs`, all
-   idempotency probes) THE SYSTEM SHALL NEVER pass `elevated=True`.
+4. WHEN performing read verbs (`list_images`, `list_containers`,
+   `inspect_container`, `get_container_logs`) THE SYSTEM SHALL NEVER
+   pass `elevated=True` (read verbs never elevate).  The idempotency
+   probes of a write verb (`images --filter`, `inspect`) SHALL run with
+   the write's elevation, so they ask the engine socket / store the
+   write changes.
 5. WHEN `config.elevated` is False THE SYSTEM SHALL NEVER pass
    `elevated=True`.

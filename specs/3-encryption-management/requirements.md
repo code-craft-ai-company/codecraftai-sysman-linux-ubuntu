@@ -239,9 +239,12 @@ duplicate `sudo`-style routing.
    `elevated=True` to the runner for every write verb
    (`enable_encryption`, `disable_encryption`, `rotate_key`,
    `backup_recovery_key`, `unlock_volume`).
-2. WHEN performing read-only operations
-   (`get_encryption_status`, `list_encrypted_volumes`, all
-   idempotency probes) THE SYSTEM SHALL NEVER pass `elevated=True`.
+2. WHEN performing read verbs
+   (`get_encryption_status`, `list_encrypted_volumes`) THE SYSTEM
+   SHALL NEVER pass `elevated=True` (read verbs never elevate).  The
+   idempotency probes of a write verb (`cryptsetup isLuks`,
+   `cryptsetup status`) SHALL run with the write's elevation
+   (`config.elevated`), because the device node is root-only.
 3. WHEN `config.elevated` is False THE SYSTEM SHALL NEVER pass
    `elevated=True`.
 

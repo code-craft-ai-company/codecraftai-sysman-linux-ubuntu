@@ -909,3 +909,56 @@ def test_user_owner_without_target_user_raises_on_write():
         raised = True
     testbase.assert_equal(raised, True)
     return
+
+
+# ----------------------------------------------------------------------
+# Regression: ExecStart= / Environment= escaping (MYT-628)
+# ----------------------------------------------------------------------
+
+
+def test_create_task_escapes_specifiers_variables_and_quotes_in_the_unit():
+    """
+        ``%`` and ``$`` in a command are doubled so systemd passes them
+        through, a lone ``;`` is escaped, an argument with a space is
+        quoted, and an Environment= value with a space is quoted as a
+        whole assignment.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_create_misses(runner=runner)
+
+    manager = UbuntuScheduledTasksManager(
+        runner=runner,
+        config=UbuntuScheduledTasksManagerConfig(elevated=True),
+    )
+    spec = UbuntuTaskSpec(
+        name="backup",
+        command=[
+            "/usr/local/bin/backup", "--tag", "%Y%m%d",
+            "--cost", "$5", "two words", ";",
+        ],
+        schedule="daily",
+        working_dir="/var/lib/backup",
+        user="root",
+        env={"GREETING": "hello world", "RATE": "50%"},
+        owner=UbuntuTaskOwner.SYSTEM,
+        description="Nightly backup",
+        enabled=True,
+    )
+    manager.create_task(spec=spec)
+
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    by_path = {c["args"][1]: c for c in tee_calls}
+    service_lines = (
+        by_path["/etc/systemd/system/backup.service"]["stdin"].splitlines()
+    )
+    testbase.assert_true(
+        "ExecStart=/usr/local/bin/backup --tag %%Y%%m%%d "
+        "--cost $$5 \"two words\" \\;" in service_lines
+    )
+    testbase.assert_true(
+        "Environment=\"GREETING=hello world\"" in service_lines
+    )
+    testbase.assert_true("Environment=RATE=50%%" in service_lines)
+    return

@@ -20,8 +20,10 @@
 
     Elevation policy:
         Write verbs and ``reload_configuration`` honour
-        ``config.elevated``.  Reads (``read_setting``,
-        ``list_settings``) and existence probes never elevate.
+        ``config.elevated``.  Read verbs (``read_setting``,
+        ``list_settings``) and existence probes never elevate.  The
+        ``cat`` a write verb runs before rewriting the file feeds the
+        write and runs with its elevation.
 """
 
 import os
@@ -36,6 +38,13 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
+from ccai.sysman.linux.ubuntu.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_for_write,
 )
 
 
@@ -140,6 +149,26 @@ class UbuntuConfigurationManager(BaseFeatureManager):
     status_class = UbuntuConfigActionStatus
     feature_name = "configuration-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuConfigManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuConfigManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs
     # ------------------------------------------------------------------
@@ -218,7 +247,17 @@ class UbuntuConfigurationManager(BaseFeatureManager):
         """
         write_command = ["tee", file]
 
-        existing = self._read_file(path=file)
+        # The whole file is written back, so a read that failed for
+        # any reason other than a missing file stops the verb.
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=file,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=read_failure, file=file, key=key,
+            )
+            return failed
         existing_content = "" if existing is None else existing
         desired_content = _set_shell_kv(
             content=existing_content, key=key, value=value,
@@ -282,7 +321,15 @@ class UbuntuConfigurationManager(BaseFeatureManager):
         """
         write_command = ["tee", file]
 
-        existing = self._read_file(path=file)
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=file,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                read_failure=read_failure, file=file, key=key,
+            )
+            return failed
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuConfigActionStatus.SKIPPED,
@@ -508,6 +555,36 @@ class UbuntuConfigurationManager(BaseFeatureManager):
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _build_read_failure(
+        self,
+        *,
+        read_failure,
+        file: str,
+        key: Optional[str],
+    ) -> UbuntuConfigActionResult:
+        """
+            Build the ``FAILED`` result of a write verb whose read of
+            the current file content failed.  Nothing is written.
+
+            :param read_failure: The failed read's ``RunResult``.
+            :param file: The file that could not be read.
+            :param key: The key to echo on the result.
+
+            :returns: The :class:`UbuntuConfigActionResult`.
+        """
+        rtnval = UbuntuConfigActionResult(
+            status=UbuntuConfigActionStatus.FAILED,
+            detail=key if key is not None else file,
+            exit_code=read_failure.exit_code,
+            stdout=read_failure.stdout,
+            stderr=read_failure.stderr,
+            command=["cat", file],
+            file=file,
+            key=key,
+            message=READ_FAILED_MESSAGE,
+        )
         return rtnval
 
     def _build_result(

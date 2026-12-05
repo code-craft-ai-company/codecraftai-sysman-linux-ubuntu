@@ -279,9 +279,11 @@ should request a follow-up.
 
 1. Build the argv:
    `["realm", "join", "--user=<admin_user>", <optional placement>,
-   "<realm>"]`.  Placement flags are `--computer-name=<name>`,
-   `--computer-ou=<ou>`, and `--server=<dc>` when the corresponding
-   spec fields are set.
+   "<realm-or-dc>"]`.  Placement flags are `--computer-name=<name>`
+   and `--computer-ou=<ou>` when the corresponding spec fields are
+   set.  The positional argument is `spec.domain_controller` when set
+   (realm(8) has no `--server` option; a DC host name is accepted in
+   place of the domain), else `spec.realm`.
 2. If `config.dry_run` → return `DRY_RUN` with the would-have-been
    argv.
 3. Call `_is_realm_joined(realm=spec.realm)`, which delegates to
@@ -387,7 +389,7 @@ and should not stall on a slow / unreachable realmd installation.
 3. **Dry-run blocks remote contact.** When `config.dry_run=True`, no
    `realm` / `sssctl` command that would reach a KDC / DC / SSSD
    socket is dispatched.
-4. **Reads do not elevate.** `list_joined_realms`,
+4. **Read verbs do not elevate.** `list_joined_realms`,
    `get_realm_status`, `resolve_user`, and `resolve_group` always
    dispatch with `elevated=False`, even when
    `config.elevated=True`.

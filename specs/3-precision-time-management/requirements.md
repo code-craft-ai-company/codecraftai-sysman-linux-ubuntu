@@ -77,10 +77,13 @@ reason about current state.
    `"unreachable"` (`?`, `x`).
 2. WHEN the coordinator calls `get_time_sources()` AND the active
    backend is timesyncd THE SYSTEM SHALL dispatch
-   `timedatectl show --property=NTP --property=NTPSynchronized
-   --property=SystemNTPServers --property=FallbackNTPServers
-   --property=ServerName --property=ServerAddress` and parse the
-   property block, marking the `ServerName` entry as `"selected"`.
+   `timedatectl show --property=NTP --property=NTPSynchronized` and
+   `timedatectl show-timesync --property=SystemNTPServers
+   --property=FallbackNTPServers --property=ServerName
+   --property=ServerAddress` (the server properties belong to
+   systemd-timesyncd and only `show-timesync` exposes them) and parse
+   the property blocks, marking the `ServerName` entry as
+   `"selected"`.
 3. WHEN no upstream sources are configured THE SYSTEM SHALL return
    an empty list rather than raise.
 
@@ -189,7 +192,7 @@ offset / frequency / jitter without hand-parsing tool output.
 2. WHEN the coordinator calls `get_drift()` AND the active backend
    is timesyncd THE SYSTEM SHALL parse the
    `NTPMessage={ ... Offset=..., Jitter=... }` blob from
-   `timedatectl show --property=NTPMessage --property=ServerName`.
+   `timedatectl show-timesync --property=NTPMessage --property=ServerName`.
 3. WHEN the chrony backend's tooling reports a "daemon not running"
    stderr signature THE SYSTEM SHALL return a `UbuntuTimeDrift` with
    `offset_seconds=0.0` and the optional fields set to `None` rather

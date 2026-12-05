@@ -877,3 +877,170 @@ def test_dotted_quad_netmask_is_converted_to_prefix():
     body = tee_calls[0]["stdin"]
     testbase.assert_equal("addresses: [10.0.0.5/24]" in body, True)
     return
+
+
+# ----------------------------------------------------------------------
+# Regression: one shared drop-in must keep every interface (MYT-114)
+# ----------------------------------------------------------------------
+
+
+def test_configure_second_interface_keeps_the_first():
+    """
+        Configuring ``eth1`` when the drop-in already describes
+        ``eth0`` writes a document holding both interfaces.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("cat", "/etc/netplan/99-ccai.yaml")] = RunResult(
+        exit_code=0, stdout=_expected_netplan_eth0(), stderr="",
+    )
+
+    manager = UbuntuNetworkConfigurationManager(
+        runner=runner,
+        config=UbuntuNetworkConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.configure_interface(
+        name="eth1",
+        address="192.168.7.5",
+        netmask="255.255.255.0",
+        gateway=None,
+    )
+
+    testbase.assert_equal(result.status, UbuntuNetworkActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        (
+            "network:\n"
+            "  version: 2\n"
+            "  ethernets:\n"
+            "    eth0:\n"
+            "      addresses: [192.168.1.42/24]\n"
+            "      gateway4: 192.168.1.1\n"
+            "    eth1:\n"
+            "      addresses: [192.168.7.5/24]\n"
+        ),
+    )
+    return
+
+
+def test_reconfigure_interface_replaces_only_its_own_entry():
+    """
+        Re-configuring ``eth0`` in a two-interface drop-in replaces the
+        ``eth0`` entry in place and leaves ``eth1`` untouched; a second
+        identical call is SKIPPED.
+    """
+    two_interfaces = (
+        "network:\n"
+        "  version: 2\n"
+        "  ethernets:\n"
+        "    eth0:\n"
+        "      addresses: [192.168.1.42/24]\n"
+        "      gateway4: 192.168.1.1\n"
+        "    eth1:\n"
+        "      addresses: [192.168.7.5/24]\n"
+    )
+    expected = (
+        "network:\n"
+        "  version: 2\n"
+        "  ethernets:\n"
+        "    eth0:\n"
+        "      addresses: [10.0.0.5/16]\n"
+        "    eth1:\n"
+        "      addresses: [192.168.7.5/24]\n"
+    )
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("cat", "/etc/netplan/99-ccai.yaml")] = RunResult(
+        exit_code=0, stdout=two_interfaces, stderr="",
+    )
+    manager = UbuntuNetworkConfigurationManager(
+        runner=runner,
+        config=UbuntuNetworkConfigurationManagerConfig(),
+    )
+
+    manager.configure_interface(
+        name="eth0", address="10.0.0.5", netmask="16", gateway=None,
+    )
+
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(tee_calls[0]["stdin"], expected)
+
+    runner.results[("cat", "/etc/netplan/99-ccai.yaml")] = RunResult(
+        exit_code=0, stdout=expected, stderr="",
+    )
+    again = manager.configure_interface(
+        name="eth0", address="10.0.0.5", netmask="16", gateway=None,
+    )
+    testbase.assert_equal(again.status, UbuntuNetworkActionStatus.SKIPPED)
+    return
+
+
+def test_configure_interface_fails_when_drop_in_cannot_be_read():
+    """
+        A read that fails for a reason other than "no such file" must
+        not be treated as an empty file: nothing is written.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("cat", "/etc/netplan/99-ccai.yaml")] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="cat: /etc/netplan/99-ccai.yaml: Permission denied",
+    )
+    manager = UbuntuNetworkConfigurationManager(
+        runner=runner,
+        config=UbuntuNetworkConfigurationManagerConfig(elevated=True),
+    )
+
+    result = manager.configure_interface(
+        name="eth1", address="192.168.7.5", netmask="24", gateway=None,
+    )
+
+    testbase.assert_equal(result.status, UbuntuNetworkActionStatus.FAILED)
+    testbase.assert_equal(result.message, "netplan_drop_in_read_failed")
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
+    apply_calls = [c for c in runner.calls if c["args"][0] == "netplan"]
+    testbase.assert_equal(apply_calls, [])
+    return
+
+
+def test_configure_interface_refuses_to_rewrite_foreign_content():
+    """
+        A drop-in that is not in the shape this manager renders is not
+        overwritten.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("cat", "/etc/netplan/99-ccai.yaml")] = RunResult(
+        exit_code=0,
+        stdout=(
+            "network:\n"
+            "  version: 2\n"
+            "  bridges:\n"
+            "    br0:\n"
+            "      interfaces: [eth0]\n"
+        ),
+        stderr="",
+    )
+    manager = UbuntuNetworkConfigurationManager(
+        runner=runner,
+        config=UbuntuNetworkConfigurationManagerConfig(),
+    )
+
+    result = manager.configure_interface(
+        name="eth1", address="192.168.7.5", netmask="24", gateway=None,
+    )
+
+    testbase.assert_equal(result.status, UbuntuNetworkActionStatus.FAILED)
+    testbase.assert_equal(result.message, "netplan_drop_in_unrecognised")
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
+    return

@@ -80,8 +80,11 @@
     Elevation policy:
         Write verbs (``add_zone``, ``remove_zone``, ``add_record``,
         ``remove_record``, ``reload_zone``) honour
-        ``config.elevated``.  Reads (``list_zones``,
-        ``list_records``, ``get_zone_status``) never elevate.
+        ``config.elevated``.  Read verbs (``list_zones``,
+        ``list_records``, ``get_zone_status``) never elevate.  The
+        ``cat`` of ``named.conf.local`` / a zone file that a write
+        verb rewrites from feeds the write and runs with its
+        elevation.
 
     Validate-before-apply:
         The contract requires that when a configuration validator
@@ -97,6 +100,8 @@ import datetime
 import os
 
 from dataclasses import dataclass
+import re
+
 from typing import Optional
 
 from ccai.sysman.common.featurebase import (
@@ -104,6 +109,13 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.linux.ubuntu.writesafety import (
+    find_config_token_problem,
+    find_config_value_problem,
+    find_path_component_problem,
+    read_failure_means_missing,
 )
 
 
@@ -131,6 +143,13 @@ _DEFAULT_SOA_REFRESH = 3600
 _DEFAULT_SOA_RETRY = 600
 _DEFAULT_SOA_EXPIRE = 1209600
 _DEFAULT_SOA_MINIMUM = 86400
+
+# Address given to the seeded ``ns1`` name server when the zone spec
+# does not carry one.  BIND refuses to load a zone whose in-zone NS
+# target has no address record, so the seed must hold one.
+_DEFAULT_NAME_SERVER_ADDRESS = "127.0.0.1"
+
+_ADDRESS_PATTERN = re.compile(r"^[0-9A-Fa-f:.]+\Z")
 
 _VALID_RECORD_TYPES = (
     "A", "AAAA", "CNAME", "MX", "TXT", "SRV", "PTR", "NS", "SOA",
@@ -211,12 +230,20 @@ class UbuntuDnsZoneSpec:
                                   this field; the renderer
                                   records it on the result for
                                   audit purposes only.
+        :param name_server_address: IPv4 or IPv6 address published
+                                    for the seeded ``ns1.<name>.``
+                                    name server.  When ``None`` the
+                                    loopback address ``127.0.0.1``
+                                    is used as a placeholder so the
+                                    new zone loads; replace it with
+                                    the server's real address.
     """
     name: str
     zone_type: str = "primary"
     zone_file: Optional[str] = None
     allow_update: bool = False
     replication_scope: Optional[str] = None
+    name_server_address: Optional[str] = None
 
 
 @dataclass
@@ -431,6 +458,18 @@ class UbuntuDnsServerManager(BaseFeatureManager):
         zone_file_path = self._zone_file_path(name=name, spec=spec)
         write_command = [_TEE, cfg.named_conf_local]
 
+        spec_problem = _find_zone_spec_problem(name=name, spec=spec)
+        if spec_problem is not None:
+            failed = self._build_result(
+                status=UbuntuDnsActionStatus.FAILED,
+                zone=name,
+                record_name=None,
+                command=write_command,
+                message=spec_problem,
+                stderr=spec_problem,
+            )
+            return failed
+
         if self._config.dry_run:
             dry = self._build_result(
                 status=UbuntuDnsActionStatus.DRY_RUN,
@@ -440,7 +479,18 @@ class UbuntuDnsServerManager(BaseFeatureManager):
             )
             return dry
 
-        existing_local = self._read_file(path=cfg.named_conf_local)
+        existing_local, read_failure = self._read_for_write(
+            path=cfg.named_conf_local,
+        )
+        if read_failure is not None:
+            failed = self._wrap_failure(
+                run_result=read_failure,
+                command=[_CAT, cfg.named_conf_local],
+                zone=name,
+                record_name=None,
+                message="could not read named.conf.local; nothing written",
+            )
+            return failed
         existing_local_text = "" if existing_local is None else existing_local
         block_present = _sentinel_block_present(
             content=existing_local_text, name=name,
@@ -466,7 +516,9 @@ class UbuntuDnsServerManager(BaseFeatureManager):
             block_body=zone_block,
         )
 
-        zone_file_body = _render_initial_zone_file(name=name)
+        zone_file_body = _render_initial_zone_file(
+            name=name, name_server_address=spec.name_server_address,
+        )
 
         # Step 1: write the named.conf.local content.
         local_write_result = self._runner.run(
@@ -492,20 +544,44 @@ class UbuntuDnsServerManager(BaseFeatureManager):
             stdin=zone_file_body,
         )
         if zone_write_result.exit_code != 0:
+            rollback_problem = self._roll_back_add_zone(
+                named_conf_local=cfg.named_conf_local,
+                previous_local=existing_local_text,
+                zone_file_path=zone_file_path,
+                remove_zone_file=False,
+            )
+            failure_message = "tee zone file failed"
+            if rollback_problem is not None:
+                failure_message = "{}; {}".format(
+                    failure_message, rollback_problem,
+                )
             failed = self._wrap_failure(
                 run_result=zone_write_result,
                 command=zone_write_command,
                 zone=name,
                 record_name=None,
-                message="tee zone file failed",
+                message=failure_message,
             )
             return failed
 
         # Step 3: validate via named-checkconf and named-checkzone.
+        # A rejected configuration is taken back out: left in place,
+        # the next add_zone would find the block and the file and
+        # report SKIPPED for a zone BIND never loaded.
         validation_failure = self._validate_configuration(
             zone_name=name, zone_file_path=zone_file_path,
         )
         if validation_failure is not None:
+            rollback_problem = self._roll_back_add_zone(
+                named_conf_local=cfg.named_conf_local,
+                previous_local=existing_local_text,
+                zone_file_path=zone_file_path,
+                remove_zone_file=not zone_file_present,
+            )
+            if rollback_problem is not None:
+                validation_failure = "{}; {}".format(
+                    validation_failure, rollback_problem,
+                )
             failed = self._build_result(
                 status=UbuntuDnsActionStatus.FAILED,
                 zone=name,
@@ -567,6 +643,20 @@ class UbuntuDnsServerManager(BaseFeatureManager):
         rm_command = [_RM, "-f", zone_file_path]
         write_command = [_TEE, cfg.named_conf_local]
 
+        name_problem = find_path_component_problem(
+            field="zone name", value=name,
+        )
+        if name_problem is not None:
+            failed = self._build_result(
+                status=UbuntuDnsActionStatus.FAILED,
+                zone=name,
+                record_name=None,
+                command=write_command,
+                message=name_problem,
+                stderr=name_problem,
+            )
+            return failed
+
         if self._config.dry_run:
             dry = self._build_result(
                 status=UbuntuDnsActionStatus.DRY_RUN,
@@ -576,7 +666,18 @@ class UbuntuDnsServerManager(BaseFeatureManager):
             )
             return dry
 
-        existing_local = self._read_file(path=cfg.named_conf_local)
+        existing_local, read_failure = self._read_for_write(
+            path=cfg.named_conf_local,
+        )
+        if read_failure is not None:
+            failed = self._wrap_failure(
+                run_result=read_failure,
+                command=[_CAT, cfg.named_conf_local],
+                zone=name,
+                record_name=None,
+                message="could not read named.conf.local; nothing written",
+            )
+            return failed
         existing_local_text = "" if existing_local is None else existing_local
         block_present = _sentinel_block_present(
             content=existing_local_text, name=name,
@@ -694,7 +795,11 @@ class UbuntuDnsServerManager(BaseFeatureManager):
         zone_file_path = "{}/db.{}".format(cfg.zone_dir, zone)
         write_command = [_TEE, zone_file_path]
 
-        validation_failure = _validate_record(record=record)
+        validation_failure = find_path_component_problem(
+            field="zone name", value=zone,
+        )
+        if validation_failure is None:
+            validation_failure = _validate_record(record=record)
         if validation_failure is not None:
             failed = self._build_result(
                 status=UbuntuDnsActionStatus.FAILED,
@@ -715,7 +820,9 @@ class UbuntuDnsServerManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._read_file(path=zone_file_path)
+        existing = self._read_file(
+            path=zone_file_path, elevated=self._config.elevated,
+        )
         if existing is None:
             failed = self._build_result(
                 status=UbuntuDnsActionStatus.FAILED,
@@ -825,6 +932,20 @@ class UbuntuDnsServerManager(BaseFeatureManager):
         zone_file_path = "{}/db.{}".format(cfg.zone_dir, zone)
         write_command = [_TEE, zone_file_path]
 
+        name_problem = find_path_component_problem(
+            field="zone name", value=zone,
+        )
+        if name_problem is not None:
+            failed = self._build_result(
+                status=UbuntuDnsActionStatus.FAILED,
+                zone=zone,
+                record_name=record.name,
+                command=write_command,
+                message=name_problem,
+                stderr=name_problem,
+            )
+            return failed
+
         if self._config.dry_run:
             dry = self._build_result(
                 status=UbuntuDnsActionStatus.DRY_RUN,
@@ -834,7 +955,9 @@ class UbuntuDnsServerManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._read_file(path=zone_file_path)
+        existing = self._read_file(
+            path=zone_file_path, elevated=self._config.elevated,
+        )
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuDnsActionStatus.SKIPPED,
@@ -977,7 +1100,9 @@ class UbuntuDnsServerManager(BaseFeatureManager):
         cfg = self._typed_config()
         rtnval: list = []
 
-        local_content = self._read_file(path=cfg.named_conf_local)
+        local_content = self._read_file(
+            path=cfg.named_conf_local, elevated=False,
+        )
         if local_content is not None:
             managed_blocks = _parse_managed_zone_blocks(
                 content=local_content,
@@ -986,7 +1111,7 @@ class UbuntuDnsServerManager(BaseFeatureManager):
                 zone_file = managed.get("zone_file")
                 record_count: Optional[int] = None
                 if zone_file is not None and len(zone_file) > 0:
-                    body = self._read_file(path=zone_file)
+                    body = self._read_file(path=zone_file, elevated=False)
                     if body is not None:
                         records = _parse_zone_records(content=body)
                         record_count = len(records)
@@ -1153,21 +1278,112 @@ class UbuntuDnsServerManager(BaseFeatureManager):
         rtnval = "{}/db.{}".format(cfg.zone_dir, name)
         return rtnval
 
-    def _read_file(self, *, path: str) -> Optional[str]:
+    def _read_file(self, *, path: str, elevated: bool) -> Optional[str]:
         """
             Read a file via ``cat``.
 
             :param path: The absolute path to read.
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation (``config.elevated``) when the
+                             read feeds a write verb.
 
             :returns: The file contents on success; ``None`` when
                       the file is missing or unreadable.
         """
         command = [_CAT, path]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _read_for_write(self, *, path: str) -> tuple:
+        """
+            Read a file a write verb is about to rewrite in full.
+
+            A missing file is an empty starting point; a read that
+            failed for any other reason leaves the content unknown and
+            the caller must not write the file back.
+
+            The read feeds the write, so it runs with the write's
+            elevation (``config.elevated``); read verbs never elevate.
+
+            :param path: The absolute path to read.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is the failed ``RunResult`` when the
+                      content could not be determined, else ``None``.
+        """
+        command = [_CAT, path]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
+        return rtnval
+
+    def _roll_back_add_zone(
+        self,
+        *,
+        named_conf_local: str,
+        previous_local: str,
+        zone_file_path: str,
+        remove_zone_file: bool,
+    ) -> Optional[str]:
+        """
+            Undo the writes of a failed :meth:`add_zone`: put the
+            previous ``named.conf.local`` content back and, when the
+            verb created it, remove the zone-data file.
+
+            :param named_conf_local: Path of ``named.conf.local``.
+            :param previous_local: Its content before the verb ran
+                                   (``""`` when it did not exist).
+            :param zone_file_path: Path of the zone-data file.
+            :param remove_zone_file: True when the verb created the
+                                     zone-data file.
+
+            :returns: ``None`` when the rollback succeeded; otherwise
+                      a message naming the step that failed.
+        """
+        problems: list = []
+
+        restore_command = [_TEE, named_conf_local]
+        restore_result = self._runner.run(
+            list(restore_command),
+            elevated=self._config.elevated,
+            stdin=previous_local,
+        )
+        if restore_result.exit_code != 0:
+            problems.append(
+                "rollback of named.conf.local failed: {}".format(
+                    restore_result.stderr,
+                ),
+            )
+
+        if remove_zone_file:
+            rm_command = [_RM, "-f", zone_file_path]
+            rm_result = self._runner.run(
+                list(rm_command),
+                elevated=self._config.elevated,
+            )
+            if rm_result.exit_code != 0:
+                problems.append(
+                    "rollback of the zone file failed: {}".format(
+                        rm_result.stderr,
+                    ),
+                )
+
+        if len(problems) == 0:
+            rtnval: Optional[str] = None
+            return rtnval
+        rtnval = "; ".join(problems)
         return rtnval
 
     def _path_exists(self, *, path: str) -> bool:
@@ -1472,6 +1688,48 @@ def _remove_sentinel_block(*, content: str, name: str) -> str:
 # ----------------------------------------------------------------------
 
 
+def _find_zone_spec_problem(
+    *,
+    name: str,
+    spec: UbuntuDnsZoneSpec,
+) -> Optional[str]:
+    """
+        Check the caller-supplied strings of a zone before anything
+        is rendered.  The zone name becomes part of a file name and of
+        a quoted ``named.conf`` statement; the zone file path is
+        written inside double quotes.
+
+        :param name: The zone name.
+        :param spec: The :class:`UbuntuDnsZoneSpec`.
+
+        :returns: ``None`` when valid; an error-message string
+                  when not.
+    """
+    problem = find_path_component_problem(field="zone name", value=name)
+    if problem is not None:
+        rtnval: Optional[str] = problem
+        return rtnval
+
+    problem = find_config_value_problem(
+        field="spec.zone_file", value=spec.zone_file, forbidden="\"",
+    )
+    if problem is not None:
+        rtnval = problem
+        return rtnval
+
+    address = spec.name_server_address
+    if address is not None:
+        if not isinstance(address, str):
+            rtnval = "spec.name_server_address must be a string"
+            return rtnval
+        if _ADDRESS_PATTERN.match(address) is None:
+            rtnval = "spec.name_server_address must be an IP address"
+            return rtnval
+
+    rtnval = None
+    return rtnval
+
+
 def _render_zone_block(
     *,
     name: str,
@@ -1529,16 +1787,25 @@ def _map_zone_type(*, zone_type: str) -> str:
     return rtnval
 
 
-def _render_initial_zone_file(*, name: str) -> str:
+def _render_initial_zone_file(
+    *,
+    name: str,
+    name_server_address: Optional[str] = None,
+) -> str:
     """
         Render an empty zone-data file body for ``name``.
 
         The initial body contains a ``$TTL`` directive, a stub
         SOA record (``ns1.<name>.`` as the primary nameserver
         and ``hostmaster.<name>.`` as the responsible person),
-        and a single ``NS`` record pointing back at ``ns1``.
+        a single ``NS`` record pointing back at ``ns1`` and the
+        address record of ``ns1``.  The address record is required:
+        ``named-checkzone`` and ``named`` both refuse a zone whose
+        in-zone NS target has no A or AAAA record.
 
         :param name: The zone name.
+        :param name_server_address: Address of ``ns1``; the loopback
+                                    placeholder when ``None``.
 
         :returns: The zone-data file body.
     """
@@ -1575,6 +1842,17 @@ def _render_initial_zone_file(*, name: str) -> str:
     )
     lines.append(";")
     lines.append("@       IN      NS      ns1.{}.".format(name))
+    if name_server_address is None or len(name_server_address) == 0:
+        address = _DEFAULT_NAME_SERVER_ADDRESS
+    else:
+        address = name_server_address
+    if ":" in address:
+        address_type = "AAAA"
+    else:
+        address_type = "A"
+    lines.append(
+        "ns1     IN      {}       {}".format(address_type, address),
+    )
     rtnval = "\n".join(lines) + "\n"
     return rtnval
 
@@ -1687,6 +1965,19 @@ def _validate_record(*, record: UbuntuDnsRecordSpec) -> Optional[str]:
         return rtnval
     if record.value is None or len(record.value) == 0:
         rtnval = "record.value is required"
+        return rtnval
+    # One record is one line of the zone file: an owner name with
+    # whitespace or a value with a line break would add records of
+    # its own.
+    problem = find_config_token_problem(
+        field="record.name", value=record.name,
+    )
+    if problem is None:
+        problem = find_config_value_problem(
+            field="record.value", value=record.value,
+        )
+    if problem is not None:
+        rtnval = problem
         return rtnval
     rtnval = None
     return rtnval

@@ -491,7 +491,7 @@ def test_restore_configuration_dispatches_cp():
 # ----------------------------------------------------------------------
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         list_settings and read_setting never pass elevated=True even
         when the config is configured to elevate.

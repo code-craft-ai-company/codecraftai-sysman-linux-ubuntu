@@ -125,14 +125,24 @@ def _timedatectl_status_payload() -> str:
     return rtnval
 
 
-def _timedatectl_show_sources_payload() -> str:
+def _timedatectl_show_ntp_payload() -> str:
     """
-        Build a representative ``timedatectl show --property=...``
-        payload.
+        Build a representative ``timedatectl show --property=NTP
+        --property=NTPSynchronized`` payload.
     """
     rtnval = (
         "NTP=yes\n"
         "NTPSynchronized=yes\n"
+    )
+    return rtnval
+
+
+def _timedatectl_show_sources_payload() -> str:
+    """
+        Build a representative ``timedatectl show-timesync
+        --property=...`` server payload.
+    """
+    rtnval = (
         "SystemNTPServers=ntp1.example.com ntp2.example.com\n"
         "FallbackNTPServers=fallback.example.com\n"
         "ServerName=ntp1.example.com\n"
@@ -143,8 +153,8 @@ def _timedatectl_show_sources_payload() -> str:
 
 def _timedatectl_show_drift_payload() -> str:
     """
-        Build a representative ``timedatectl show --property=NTPMessage``
-        payload.
+        Build a representative ``timedatectl show-timesync
+        --property=NTPMessage`` payload.
     """
     rtnval = (
         "NTPMessage={ Leap=0, Version=4, Mode=4, Stratum=2, "
@@ -327,20 +337,29 @@ def test_get_time_status_parses_timedatectl_output():
 
 def test_get_time_sources_parses_timedatectl_output():
     """
-        get_time_sources under timesyncd parses the ``timedatectl show``
-        property block.
+        get_time_sources under timesyncd reads NTP / NTPSynchronized
+        with ``timedatectl show`` and the server properties, which only
+        systemd-timesyncd exposes, with ``timedatectl show-timesync``.
     """
     runner = _MockCommandRunner()
     show_argv = (
         "timedatectl", "show",
         "--property=NTP",
         "--property=NTPSynchronized",
+    )
+    runner.results[show_argv] = RunResult(
+        exit_code=0,
+        stdout=_timedatectl_show_ntp_payload(),
+        stderr="",
+    )
+    timesync_argv = (
+        "timedatectl", "show-timesync",
         "--property=SystemNTPServers",
         "--property=FallbackNTPServers",
         "--property=ServerName",
         "--property=ServerAddress",
     )
-    runner.results[show_argv] = RunResult(
+    runner.results[timesync_argv] = RunResult(
         exit_code=0,
         stdout=_timedatectl_show_sources_payload(),
         stderr="",
@@ -369,7 +388,7 @@ def test_get_drift_parses_timedatectl_output():
     """
     runner = _MockCommandRunner()
     show_argv = (
-        "timedatectl", "show",
+        "timedatectl", "show-timesync",
         "--property=NTPMessage",
         "--property=ServerName",
     )
@@ -391,6 +410,42 @@ def test_get_drift_parses_timedatectl_output():
     testbase.assert_equal(
         abs((drift.jitter_seconds or 0.0) - 1e-3) < 1e-9, True,
     )
+    return
+
+
+def test_timesyncd_server_properties_come_from_show_timesync():
+    """
+        The timesyncd server and NTPMessage properties are not
+        timedated properties: ``timedatectl show`` is asked only for
+        NTP / NTPSynchronized, never for them.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    manager = UbuntuPrecisionTimeManager(
+        runner=runner,
+        config=UbuntuPrecisionTimeManagerConfig(
+            backend=UbuntuTimeBackend.TIMESYNCD,
+        ),
+    )
+
+    manager.get_time_sources()
+    manager.get_drift()
+
+    timesync_only = (
+        "--property=SystemNTPServers", "--property=FallbackNTPServers",
+        "--property=ServerName", "--property=ServerAddress",
+        "--property=NTPMessage",
+    )
+    for call in runner.calls:
+        if call["args"][:2] == ["timedatectl", "show"]:
+            for prop in timesync_only:
+                testbase.assert_equal(prop in call["args"], False)
+    timesync_calls = [
+        c for c in runner.calls
+        if c["args"][:2] == ["timedatectl", "show-timesync"]
+    ]
+    testbase.assert_equal(len(timesync_calls), 2)
     return
 
 
@@ -735,9 +790,9 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Read-only verbs never pass ``elevated=True``.
+        Read verbs never pass ``elevated=True``.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),

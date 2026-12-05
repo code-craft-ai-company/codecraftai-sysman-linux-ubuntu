@@ -99,10 +99,11 @@
         Write verbs (``add_share``, ``remove_share``,
         ``set_share_permissions``, ``reload_config``,
         ``add_samba_user``, ``remove_samba_user``) honour
-        ``config.elevated``.  Reads (``list_shares``, ``get_share``,
-        ``list_samba_users``) never elevate.  The ``cat`` /
-        ``pdbedit -L`` probes used inside write paths to drive
-        idempotency decisions also do not elevate.
+        ``config.elevated``.  Read verbs (``list_shares``,
+        ``get_share``, ``list_samba_users``) never elevate.  The
+        ``cat`` / ``pdbedit -L`` probes used inside write paths to
+        drive idempotency decisions feed the write and run with the
+        write's elevation (the passdb is readable by root only).
 """
 
 import os
@@ -115,6 +116,12 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.linux.ubuntu.writesafety import (
+    find_config_token_problem,
+    find_config_value_problem,
+    read_for_write,
 )
 
 
@@ -525,7 +532,31 @@ class UbuntuSambaServerManager(BaseFeatureManager):
         target_path = self._typed_config().smb_conf
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        problem = _find_share_spec_problem(spec=spec)
+        if problem is not None:
+            rejected = self._build_result(
+                status=UbuntuSambaActionStatus.FAILED,
+                share_name=spec.name,
+                username=None,
+                command=write_command,
+                message=problem,
+            )
+            return rejected
+
+        # The whole file is written back, so a read that failed for
+        # any reason other than a missing file stops the verb.
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=target_path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, target_path],
+                share_name=spec.name,
+                username=None,
+            )
+            return failed
         existing_content = "" if existing is None else existing
         existing_sections = _parse_smb_conf(content=existing_content)
 
@@ -599,7 +630,18 @@ class UbuntuSambaServerManager(BaseFeatureManager):
         target_path = self._typed_config().smb_conf
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=target_path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, target_path],
+                share_name=name,
+                username=None,
+            )
+            return failed
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuSambaActionStatus.SKIPPED,
@@ -685,7 +727,29 @@ class UbuntuSambaServerManager(BaseFeatureManager):
         target_path = self._typed_config().smb_conf
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        problem = _find_acl_problem(acl=acl)
+        if problem is not None:
+            rejected = self._build_result(
+                status=UbuntuSambaActionStatus.FAILED,
+                share_name=name,
+                username=None,
+                command=write_command,
+                message=problem,
+            )
+            return rejected
+
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=target_path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, target_path],
+                share_name=name,
+                username=None,
+            )
+            return failed
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuSambaActionStatus.SKIPPED,
@@ -878,7 +942,25 @@ class UbuntuSambaServerManager(BaseFeatureManager):
         """
         command = [_SMBPASSWD, "-x", name]
 
-        existing_users = self._invoke_pdbedit_list_safe()
+        # "Not present" is only an answer when the probe ran.  The
+        # passdb is readable by root only; a probe that failed says
+        # nothing about the user, and reporting SKIPPED would leave a
+        # de-provisioned user with a working SMB password.
+        probe_command = [_PDBEDIT, "-L"]
+        probe_result = self._runner.run(
+            list(probe_command), elevated=self._config.elevated,
+        )
+        if probe_result.exit_code != 0:
+            failed = self._wrap_runner_result(
+                run_result=probe_result,
+                command=probe_command,
+                share_name=None,
+                username=name,
+            )
+            return failed
+        existing_users = _usernames_from_pdbedit_short(
+            text=probe_result.stdout,
+        )
         if not _user_in_list(users=existing_users, username=name):
             skipped = self._build_result(
                 status=UbuntuSambaActionStatus.SKIPPED,
@@ -982,27 +1064,19 @@ class UbuntuSambaServerManager(BaseFeatureManager):
             ``remove_samba_user`` idempotency probe.  Failures here
             return an empty list rather than raising — the calling
             verb will surface the failure via the subsequent
-            ``smbpasswd`` dispatch.
+            ``smbpasswd`` dispatch.  The probe feeds the write, so it
+            runs with the write's elevation.
 
             :returns: A list of usernames (lowercased).
         """
         command = [_PDBEDIT, "-L"]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
         if run_result.exit_code != 0:
             rtnval: list = []
             return rtnval
-        rtnval = []
-        for raw in run_result.stdout.splitlines():
-            stripped = raw.strip()
-            if len(stripped) == 0:
-                continue
-            # ``pdbedit -L`` emits ``<user>:<uid>:<gecos>``.
-            colon = stripped.find(":")
-            if colon == -1:
-                rtnval.append(stripped)
-                continue
-            username = stripped[:colon]
-            rtnval.append(username)
+        rtnval = _usernames_from_pdbedit_short(text=run_result.stdout)
         return rtnval
 
     def _invoke_smbcontrol_reload(
@@ -1139,6 +1213,168 @@ class UbuntuSambaServerManager(BaseFeatureManager):
 # ----------------------------------------------------------------------
 # Module-level helpers — smb.conf parser / renderer
 # ----------------------------------------------------------------------
+
+
+def _usernames_from_pdbedit_short(*, text: str) -> list:
+    """
+        Extract the usernames from ``pdbedit -L`` output, which emits
+        one ``<user>:<uid>:<gecos>`` line per account.
+
+        :param text: The command's stdout.
+
+        :returns: The usernames in listing order.
+    """
+    rtnval: list = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if len(stripped) == 0:
+            continue
+        colon = stripped.find(":")
+        if colon == -1:
+            rtnval.append(stripped)
+            continue
+        username = stripped[:colon]
+        rtnval.append(username)
+    return rtnval
+
+
+def _find_smb_value_problem(
+    *,
+    field: str,
+    value: Optional[str],
+    single_token: bool,
+) -> Optional[str]:
+    """
+        Check one value written into ``smb.conf``.  A line break adds
+        directives of its own (``root preexec = ...`` runs a command
+        as root), and a trailing backslash continues the line into the
+        directive below it.
+
+        :param field: Name of the field, used in the error message.
+        :param value: The value to check; ``None`` is accepted.
+        :param single_token: True when the value is one item of a
+                             space-separated list.
+
+        :returns: ``None`` when valid; an error-message string when
+                  not.
+    """
+    if single_token:
+        problem = find_config_token_problem(field=field, value=value)
+    else:
+        problem = find_config_value_problem(field=field, value=value)
+    if problem is not None:
+        rtnval: Optional[str] = problem
+        return rtnval
+    if value is not None and value.rstrip().endswith("\\"):
+        rtnval = "{} must not end with a backslash".format(field)
+        return rtnval
+    rtnval = None
+    return rtnval
+
+
+def _find_share_spec_problem(
+    *,
+    spec: UbuntuSambaShareSpec,
+) -> Optional[str]:
+    """
+        Check a share spec before it is rendered into ``smb.conf``.
+
+        :param spec: The :class:`UbuntuSambaShareSpec`.
+
+        :returns: ``None`` when valid; an error-message string when
+                  not.
+    """
+    if not isinstance(spec.name, str) or len(spec.name.strip()) == 0:
+        rtnval: Optional[str] = "spec.name is required"
+        return rtnval
+    problem = find_config_value_problem(
+        field="spec.name", value=spec.name, forbidden="[]",
+    )
+    if problem is None:
+        problem = _find_smb_value_problem(
+            field="spec.path", value=spec.path, single_token=False,
+        )
+    if problem is None:
+        problem = _find_smb_value_problem(
+            field="spec.description",
+            value=spec.description,
+            single_token=False,
+        )
+    if problem is not None:
+        rtnval = problem
+        return rtnval
+
+    user_lists = (
+        ("spec.valid_users", spec.valid_users),
+        ("spec.read_list", spec.read_list),
+        ("spec.write_list", spec.write_list),
+    )
+    for field_name, users in user_lists:
+        problem = _find_user_list_problem(field=field_name, users=users)
+        if problem is not None:
+            rtnval = problem
+            return rtnval
+
+    rtnval = None
+    return rtnval
+
+
+def _find_acl_problem(*, acl: UbuntuSambaShareAcl) -> Optional[str]:
+    """
+        Check a share ACL before it is rendered into ``smb.conf``.
+
+        :param acl: The :class:`UbuntuSambaShareAcl`.
+
+        :returns: ``None`` when valid; an error-message string when
+                  not.
+    """
+    user_lists = (
+        ("acl.full_access_users", acl.full_access_users),
+        ("acl.read_users", acl.read_users),
+        ("acl.write_users", acl.write_users),
+        ("acl.denied_users", acl.denied_users),
+    )
+    for field_name, users in user_lists:
+        problem = _find_user_list_problem(field=field_name, users=users)
+        if problem is not None:
+            rtnval: Optional[str] = problem
+            return rtnval
+
+    rtnval = None
+    return rtnval
+
+
+def _find_user_list_problem(
+    *,
+    field: str,
+    users: Optional[list],
+) -> Optional[str]:
+    """
+        Check a list of principals rendered as one space-separated
+        ``smb.conf`` value.
+
+        :param field: Name of the field, used in the error message.
+        :param users: The principals, or ``None``.
+
+        :returns: ``None`` when valid; an error-message string when
+                  not.
+    """
+    if users is not None:
+        for user in users:
+            if not isinstance(user, str) or len(user) == 0:
+                rtnval: Optional[str] = (
+                    "{} entries must be non-empty strings".format(field)
+                )
+                return rtnval
+            problem = _find_smb_value_problem(
+                field=field, value=user, single_token=True,
+            )
+            if problem is not None:
+                rtnval = problem
+                return rtnval
+
+    rtnval = None
+    return rtnval
 
 
 def _parse_smb_conf(*, content: str) -> list:

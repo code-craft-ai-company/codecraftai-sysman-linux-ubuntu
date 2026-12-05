@@ -634,7 +634,7 @@ def test_set_baseline_dry_run_short_circuits():
 # ----------------------------------------------------------------------
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         list_profiles and get_baseline never pass ``elevated=True``.
     """
