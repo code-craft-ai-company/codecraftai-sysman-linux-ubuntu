@@ -578,7 +578,7 @@ def test_writes_pass_elevated_when_configured():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         get_log and list_logs never pass ``elevated=True`` even with
         elevation enabled in the config.
@@ -648,4 +648,35 @@ def test_log_entry_dataclass_round_trip():
     testbase.assert_equal(entry.priority, 4)
     testbase.assert_equal(entry.unit, "kernel")
     testbase.assert_equal(entry.timestamp, "1712345678901234")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: tail_log does not follow by default (MYT-480)
+# ----------------------------------------------------------------------
+
+
+def test_tail_log_default_does_not_follow():
+    """
+        The runner is synchronous, so ``journalctl -f`` would never
+        return: by default tail_log asks for the backlog only.
+    """
+    runner = _MockCommandRunner()
+    payload = _journal_lines([
+        {"MESSAGE": "first", "PRIORITY": "6"},
+    ])
+    runner.results[(
+        "journalctl", "-u", "nginx.service", "--no-pager", "-o", "json",
+    )] = RunResult(exit_code=0, stdout=payload, stderr="")
+
+    manager = UbuntuLogManager(
+        runner=runner, config=UbuntuLogManagerConfig(),
+    )
+    collected = list(manager.tail_log(name="nginx.service"))
+
+    testbase.assert_equal(len(collected), 1)
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["journalctl", "-u", "nginx.service", "--no-pager", "-o", "json"],
+    )
     return

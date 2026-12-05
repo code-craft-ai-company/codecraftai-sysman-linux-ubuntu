@@ -621,11 +621,10 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Read verbs (``list_exports``, ``get_export_status``) and the
-        ``cat`` / ``exportfs -v`` probes used inside write paths
-        never pass ``elevated=True``.
+        Read verbs (``list_exports``, ``get_export_status``) never
+        pass ``elevated=True``.
     """
     runner = _MockCommandRunner()
     runner.default_result = _ok()
@@ -830,4 +829,137 @@ def test_export_status_dataclass_shape():
     testbase.assert_equal(status.is_active, False)
     testbase.assert_equal(status.client_count, 0)
     testbase.assert_equal(status.flags, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: continued lines, failed reads and value validation
+# (MYT-481, MYT-188, MYT-246)
+# ----------------------------------------------------------------------
+
+
+_CONTINUED_EXPORTS = (
+    "/srv/a 10.0.0.1(ro)\n"
+    "/srv/data 10.0.0.2(rw,sync) \\\n"
+    "    backup.example.com(ro,no_root_squash)\n"
+    "/srv/b 10.0.0.3(ro)\n"
+)
+
+
+def test_parse_exports_file_joins_continued_lines():
+    """
+        A backslash-continued entry is one export with two clients.
+    """
+    exports = _parse_exports_file(content=_CONTINUED_EXPORTS)
+
+    testbase.assert_equal(
+        [entry.path for entry in exports],
+        ["/srv/a", "/srv/data", "/srv/b"],
+    )
+    testbase.assert_equal(
+        [client.host for client in exports[1].clients],
+        ["10.0.0.2", "backup.example.com"],
+    )
+    return
+
+
+def test_remove_export_drops_the_continuation_of_the_entry():
+    """
+        Removing a continued export removes all of its lines.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    _seed_cat(runner, path=_EXPORTS_PATH, body=_CONTINUED_EXPORTS)
+    _seed_exportfs_v(runner, stdout="")
+
+    manager = UbuntuNfsServerManager(
+        runner=runner, config=UbuntuNfsManagerConfig(elevated=True),
+    )
+    result = manager.remove_export(path="/srv/data")
+
+    testbase.assert_equal(result.status, UbuntuNfsActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        "/srv/a 10.0.0.1(ro)\n/srv/b 10.0.0.3(ro)\n",
+    )
+    return
+
+
+def test_add_export_replaces_a_continued_entry_as_a_whole():
+    """
+        Replacing a continued export leaves no orphan continuation.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    _seed_cat(runner, path=_EXPORTS_PATH, body=_CONTINUED_EXPORTS)
+    _seed_exportfs_v(runner, stdout="")
+
+    manager = UbuntuNfsServerManager(
+        runner=runner, config=UbuntuNfsManagerConfig(elevated=True),
+    )
+    spec = UbuntuNfsExportSpec(
+        path="/srv/data",
+        clients=[UbuntuNfsClientSpec(host="10.0.0.9", options=["ro"])],
+    )
+    result = manager.add_export(spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuNfsActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        "/srv/a 10.0.0.1(ro)\n/srv/data 10.0.0.9(ro)\n/srv/b 10.0.0.3(ro)\n",
+    )
+    return
+
+
+def test_add_export_fails_when_exports_file_cannot_be_read():
+    """
+        A failed read of /etc/exports (other than a missing file)
+        stops add_export before the file is replaced.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    runner.results[("cat", _EXPORTS_PATH)] = RunResult(
+        exit_code=1, stdout="", stderr="cat: Input/output error",
+    )
+
+    manager = UbuntuNfsServerManager(
+        runner=runner, config=UbuntuNfsManagerConfig(elevated=True),
+    )
+    spec = UbuntuNfsExportSpec(
+        path="/srv/data",
+        clients=[UbuntuNfsClientSpec(host="10.0.0.9", options=["ro"])],
+    )
+    result = manager.add_export(spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuNfsActionStatus.FAILED)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_add_export_rejects_a_client_host_with_a_line_break():
+    """
+        A host carrying a line break would add an export of its own.
+    """
+    runner = _MockCommandRunner()
+    manager = UbuntuNfsServerManager(
+        runner=runner, config=UbuntuNfsManagerConfig(elevated=True),
+    )
+    spec = UbuntuNfsExportSpec(
+        path="/srv/data",
+        clients=[
+            UbuntuNfsClientSpec(
+                host="10.0.0.1(rw)\n/ *(rw,no_root_squash)",
+                options=["ro"],
+            ),
+        ],
+    )
+    result = manager.add_export(spec=spec)
+
+    testbase.assert_equal(result.status, UbuntuNfsActionStatus.FAILED)
+    testbase.assert_equal(runner.calls, [])
     return

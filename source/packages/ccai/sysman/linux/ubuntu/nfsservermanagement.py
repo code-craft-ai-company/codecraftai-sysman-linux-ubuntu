@@ -86,10 +86,10 @@
     Elevation policy:
         Write verbs (``add_export``, ``remove_export``,
         ``reload_exports``, ``set_export_options``) honour
-        ``config.elevated``.  Reads (``list_exports``,
-        ``get_export_status``) never elevate.  The ``cat`` /
-        ``exportfs -v`` probes used inside write paths to drive
-        idempotency decisions also do not elevate.
+        ``config.elevated``.  Read verbs (``list_exports``,
+        ``get_export_status``) never elevate.  The ``cat`` of the
+        exports file a write path rewrites from feeds the write and
+        runs with its elevation.
 """
 
 import os
@@ -102,6 +102,11 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.linux.ubuntu.writesafety import (
+    find_config_token_problem,
+    read_for_write,
 )
 
 
@@ -410,7 +415,29 @@ class UbuntuNfsServerManager(BaseFeatureManager):
         target_path = self._typed_config().exports_file
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        problem = _find_export_spec_problem(spec=spec)
+        if problem is not None:
+            rejected = self._build_result(
+                status=UbuntuNfsActionStatus.FAILED,
+                path=spec.path,
+                command=write_command,
+                message=problem,
+            )
+            return rejected
+
+        # The whole file is written back, so a read that failed for
+        # any reason other than a missing file stops the verb.
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=target_path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, target_path],
+                path=spec.path,
+            )
+            return failed
         existing_content = "" if existing is None else existing
 
         existing_exports = _parse_exports_file(content=existing_content)
@@ -480,7 +507,17 @@ class UbuntuNfsServerManager(BaseFeatureManager):
         target_path = self._typed_config().exports_file
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=target_path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, target_path],
+                path=path,
+            )
+            return failed
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuNfsActionStatus.SKIPPED,
@@ -587,7 +624,27 @@ class UbuntuNfsServerManager(BaseFeatureManager):
         target_path = self._typed_config().exports_file
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        problem = _find_export_options_problem(options=list(options))
+        if problem is not None:
+            rejected = self._build_result(
+                status=UbuntuNfsActionStatus.FAILED,
+                path=path,
+                command=write_command,
+                message=problem,
+            )
+            return rejected
+
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=target_path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, target_path],
+                path=path,
+            )
+            return failed
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuNfsActionStatus.SKIPPED,
@@ -847,6 +904,130 @@ class UbuntuNfsServerManager(BaseFeatureManager):
 # ----------------------------------------------------------------------
 
 
+def _logical_export_lines(*, content: str) -> list:
+    """
+        Split an ``/etc/exports`` body into logical lines.
+
+        Per exports(5) an entry may be continued across newlines with
+        a trailing backslash.  Each returned item pairs the physical
+        lines of one logical line with its joined text, so an editor
+        can replace or drop the whole entry and copy every other line
+        through unchanged.
+
+        :param content: The raw file content.
+
+        :returns: A list of ``(physical_lines, logical_text)`` tuples
+                  in file order.
+    """
+    rtnval: list = []
+    current: Optional[list] = None
+    for raw in content.splitlines():
+        if current is None:
+            stripped = raw.strip()
+            if len(stripped) == 0 or stripped.startswith("#"):
+                rtnval.append(([raw], raw))
+                continue
+            current = [raw]
+        else:
+            current.append(raw)
+
+        if raw.rstrip().endswith("\\"):
+            continue
+        rtnval.append((current, _join_continued_lines(lines=current)))
+        current = None
+
+    if current is not None:
+        rtnval.append((current, _join_continued_lines(lines=current)))
+    return rtnval
+
+
+def _join_continued_lines(*, lines: list) -> str:
+    """
+        Join the physical lines of one continued ``/etc/exports``
+        entry into a single line, dropping the trailing backslashes.
+
+        :param lines: The physical lines.
+
+        :returns: The logical line.
+    """
+    parts: list = []
+    for raw in lines:
+        text = raw.rstrip()
+        if text.endswith("\\"):
+            text = text[:-1]
+        parts.append(text.strip())
+    rtnval = " ".join(part for part in parts if len(part) > 0)
+    return rtnval
+
+
+def _find_export_spec_problem(*, spec: UbuntuNfsExportSpec) -> Optional[str]:
+    """
+        Check an export spec before it is rendered as one line of
+        ``/etc/exports``.  A line break or whitespace in the path, a
+        host or an option would add exports or clients of its own.
+
+        :param spec: The :class:`UbuntuNfsExportSpec`.
+
+        :returns: ``None`` when valid; an error-message string when
+                  not.
+    """
+    if not isinstance(spec.path, str) or not spec.path.startswith("/"):
+        rtnval: Optional[str] = "spec.path must be an absolute path"
+        return rtnval
+    problem = find_config_token_problem(
+        field="spec.path", value=spec.path, forbidden="#\\",
+    )
+    if problem is not None:
+        rtnval = problem
+        return rtnval
+
+    if spec.clients is not None:
+        for client in spec.clients:
+            if not isinstance(client.host, str) or len(client.host) == 0:
+                rtnval = "client host is required"
+                return rtnval
+            problem = find_config_token_problem(
+                field="client host", value=client.host, forbidden="()#\\",
+            )
+            if problem is not None:
+                rtnval = problem
+                return rtnval
+            problem = _find_export_options_problem(options=client.options)
+            if problem is not None:
+                rtnval = problem
+                return rtnval
+
+    rtnval = None
+    return rtnval
+
+
+def _find_export_options_problem(*, options: Optional[list]) -> Optional[str]:
+    """
+        Check a per-client option list: every option must be a single
+        token that cannot close the ``(...)`` group or start another
+        option.
+
+        :param options: The option list, or ``None``.
+
+        :returns: ``None`` when valid; an error-message string when
+                  not.
+    """
+    if options is not None:
+        for option in options:
+            if not isinstance(option, str) or len(option) == 0:
+                rtnval: Optional[str] = "export option must be a string"
+                return rtnval
+            problem = find_config_token_problem(
+                field="export option", value=option, forbidden="(),#\\",
+            )
+            if problem is not None:
+                rtnval = problem
+                return rtnval
+
+    rtnval = None
+    return rtnval
+
+
 def _parse_exports_file(*, content: str) -> list:
     """
         Parse an ``/etc/exports`` file body into a list of
@@ -868,8 +1049,8 @@ def _parse_exports_file(*, content: str) -> list:
                   populates that field after parsing.
     """
     rtnval: list = []
-    for raw in content.splitlines():
-        stripped = raw.strip()
+    for _physical, logical in _logical_export_lines(content=content):
+        stripped = logical.strip()
         if len(stripped) == 0:
             continue
         if stripped.startswith("#"):
@@ -1075,13 +1256,13 @@ def _upsert_export(
     rendered_line = _render_export_line(spec=spec)
     new_lines: list = []
     replaced = False
-    for raw in content.splitlines():
-        stripped = raw.strip()
+    for physical, logical in _logical_export_lines(content=content):
+        stripped = logical.strip()
         if len(stripped) == 0:
-            new_lines.append(raw)
+            new_lines.extend(physical)
             continue
         if stripped.startswith("#"):
-            new_lines.append(raw)
+            new_lines.extend(physical)
             continue
         tokens = stripped.split()
         if len(tokens) >= 1 and tokens[0] == spec.path and not replaced:
@@ -1093,7 +1274,7 @@ def _upsert_export(
             # collapses to a single rendered line at the first
             # occurrence.
             continue
-        new_lines.append(raw)
+        new_lines.extend(physical)
 
     if not replaced:
         new_lines.append(rendered_line)
@@ -1115,18 +1296,18 @@ def _remove_export_lines(*, content: str, path: str) -> str:
         :returns: The updated content.
     """
     new_lines: list = []
-    for raw in content.splitlines():
-        stripped = raw.strip()
+    for physical, logical in _logical_export_lines(content=content):
+        stripped = logical.strip()
         if len(stripped) == 0:
-            new_lines.append(raw)
+            new_lines.extend(physical)
             continue
         if stripped.startswith("#"):
-            new_lines.append(raw)
+            new_lines.extend(physical)
             continue
         tokens = stripped.split()
         if len(tokens) >= 1 and tokens[0] == path:
             continue
-        new_lines.append(raw)
+        new_lines.extend(physical)
 
     body = "\n".join(new_lines)
     if len(body) > 0 and not body.endswith("\n"):
@@ -1153,20 +1334,20 @@ def _set_options_for_path(
     """
     new_lines: list = []
     matched = False
-    for raw in content.splitlines():
-        stripped = raw.strip()
+    for physical, logical in _logical_export_lines(content=content):
+        stripped = logical.strip()
         if len(stripped) == 0:
-            new_lines.append(raw)
+            new_lines.extend(physical)
             continue
         if stripped.startswith("#"):
-            new_lines.append(raw)
+            new_lines.extend(physical)
             continue
         tokens = stripped.split()
         if len(tokens) < 2:
-            new_lines.append(raw)
+            new_lines.extend(physical)
             continue
         if tokens[0] != path:
-            new_lines.append(raw)
+            new_lines.extend(physical)
             continue
         matched = True
         new_clients: list = []

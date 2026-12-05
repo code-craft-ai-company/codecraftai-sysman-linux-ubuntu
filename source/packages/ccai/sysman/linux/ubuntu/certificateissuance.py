@@ -80,7 +80,14 @@
 
     Elevation policy:
         Mutating verbs honour ``config.elevated`` and pass it
-        through to the runner.  Reads do not elevate.
+        through to the runner.  Read verbs (``get_certificate``,
+        ``list_certificates``) never elevate.  The reads a write verb
+        makes before it writes (the current certificate of
+        ``request`` / ``renew`` / ``revoke``, the source and current
+        alias of ``import_certificate``, and for
+        ``export_certificate`` the certificate, the root-only private
+        key and the destination) feed the write and run with its
+        elevation.
 
     Credential safety:
         No verb places passphrase / ACME credential bytes on argv.
@@ -113,11 +120,23 @@ from ccai.sysman.common.featurebase import (
 
 _CAT = "cat"
 _TEE = "tee"
+_INSTALL = "install"
 _LS = "ls"
 _OPENSSL = "openssl"
 _CERTBOT = "certbot"
 
 _DEFAULT_CERT_DIR = "/etc/letsencrypt/live"
+
+# Mode of an exported bundle that holds a private key.
+_PRIVATE_BUNDLE_MODE = "0600"
+
+# ``openssl req -newkey ec:<x>`` reads EC parameters from the FILE
+# <x>; a curve is selected with ``-pkeyopt ec_paramgen_curve:<name>``.
+_EC_CURVE_BY_KEY_LENGTH = {
+    256: "prime256v1",
+    384: "secp384r1",
+    521: "secp521r1",
+}
 
 _PEM_BEGIN = "-----BEGIN CERTIFICATE-----"
 _PEM_END = "-----END CERTIFICATE-----"
@@ -354,6 +373,7 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         existing_info = self._read_cert_info_for_alias(
             alias=spec.alias,
             path=existing_path,
+            elevated=self._config.elevated,
         )
         if existing_info is not None:
             days = _days_until(not_after=existing_info.not_after)
@@ -399,6 +419,7 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         existing_info = self._read_cert_info_for_alias(
             alias=alias,
             path=existing_path,
+            elevated=self._config.elevated,
         )
         if existing_info is None:
             failed = self._build_result(
@@ -456,6 +477,7 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         existing_info = self._read_cert_info_for_alias(
             alias=alias,
             path=existing_path,
+            elevated=self._config.elevated,
         )
         if existing_info is None:
             skipped = self._build_result(
@@ -504,7 +526,9 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
             :returns: The :class:`UbuntuCertIssuanceActionResult`.
         """
         cert_path = self._alias_path(alias=alias)
-        cert_content = self._read_file(path=cert_path)
+        cert_content = self._read_file(
+            path=cert_path, elevated=self._config.elevated,
+        )
         if cert_content is None:
             failed = self._build_result(
                 status=UbuntuCertIssuanceActionStatus.FAILED,
@@ -518,7 +542,9 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
 
         if include_private_key:
             key_path = self._alias_key_path(alias=alias)
-            key_content = self._read_file(path=key_path)
+            key_content = self._read_file(
+                path=key_path, elevated=self._config.elevated,
+            )
             if key_content is None:
                 failed = self._build_result(
                     status=UbuntuCertIssuanceActionStatus.FAILED,
@@ -533,7 +559,9 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         else:
             output_content = cert_content
 
-        existing_dest = self._read_file(path=path)
+        existing_dest = self._read_file(
+            path=path, elevated=self._config.elevated,
+        )
         if existing_dest is not None and existing_dest == output_content:
             skipped = self._build_result(
                 status=UbuntuCertIssuanceActionStatus.SKIPPED,
@@ -557,6 +585,32 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
             )
             return dry
 
+        if include_private_key:
+            # ``tee`` would create the bundle with the default umask
+            # (world-readable).  The destination is created empty with
+            # mode 0600 first; ``tee`` then writes into that file and
+            # the mode stays.
+            prepare_command = [
+                _INSTALL, "-m", _PRIVATE_BUNDLE_MODE, "/dev/null", path,
+            ]
+            prepare_result = self._runner.run(
+                list(prepare_command),
+                elevated=self._config.elevated,
+            )
+            if prepare_result.exit_code != 0:
+                failed = UbuntuCertIssuanceActionResult(
+                    status=UbuntuCertIssuanceActionStatus.FAILED,
+                    detail="could not create the bundle with mode 0600",
+                    exit_code=prepare_result.exit_code,
+                    stdout=prepare_result.stdout,
+                    stderr=prepare_result.stderr,
+                    command=list(prepare_command),
+                    alias=alias,
+                    subject=None,
+                    fingerprint=None,
+                )
+                return failed
+
         run_result = self._runner.run(
             list(write_command),
             elevated=self._config.elevated,
@@ -568,11 +622,18 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         else:
             mapped_status = UbuntuCertIssuanceActionStatus.FAILED
 
+        # ``tee`` echoes its input: with a private key in the payload
+        # that echo is kept off the result.
+        if include_private_key:
+            result_stdout = ""
+        else:
+            result_stdout = run_result.stdout
+
         rtnval = UbuntuCertIssuanceActionResult(
             status=mapped_status,
             detail=None,
             exit_code=run_result.exit_code,
-            stdout=run_result.stdout,
+            stdout=result_stdout,
             stderr=run_result.stderr,
             command=list(write_command),
             alias=alias,
@@ -599,7 +660,9 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
 
             :returns: The :class:`UbuntuCertIssuanceActionResult`.
         """
-        source_content = self._read_file(path=path)
+        source_content = self._read_file(
+            path=path, elevated=self._config.elevated,
+        )
         if source_content is None:
             failed = self._build_result(
                 status=UbuntuCertIssuanceActionStatus.FAILED,
@@ -641,7 +704,9 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
             return failed
 
         existing_path = self._alias_path(alias=alias)
-        existing_content = self._read_file(path=existing_path)
+        existing_content = self._read_file(
+            path=existing_path, elevated=self._config.elevated,
+        )
         if existing_content is not None:
             existing_blocks = _parse_pem_blocks(content=existing_content)
             if len(existing_blocks) > 0:
@@ -721,6 +786,7 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         rtnval = self._read_cert_info_for_alias(
             alias=alias,
             path=cert_path,
+            elevated=False,
         )
         return rtnval
 
@@ -968,19 +1034,49 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         cert_path = self._alias_path(alias=spec.alias)
         key_path = self._alias_key_path(alias=spec.alias)
         csr_path = self._alias_csr_path(alias=spec.alias)
-        algorithm = spec.key_algorithm.lower()
-        algorithm_token = "{}:{}".format(algorithm, spec.key_length)
         subject = _format_subject(common_name=spec.common_name)
 
-        req_argv: list = [
-            cfg.openssl_cli,
-            "req",
-            "-newkey", algorithm_token,
+        newkey_args = _format_newkey_args(
+            key_algorithm=spec.key_algorithm, key_length=spec.key_length,
+        )
+        san_value = None
+        san_problem = None
+        if newkey_args is None:
+            san_problem = (
+                "unsupported EC key_length {}; use 256, 384 or 521"
+                .format(spec.key_length)
+            )
+        elif spec.sans is not None and len(spec.sans) > 0:
+            san_problem = _find_san_problem(
+                common_name=spec.common_name, sans=spec.sans,
+            )
+            if san_problem is None:
+                san_value = _format_openssl_san_value(
+                    common_name=spec.common_name, sans=spec.sans,
+                )
+        if san_problem is not None:
+            rejected = self._build_result(
+                status=UbuntuCertIssuanceActionStatus.FAILED,
+                alias=spec.alias,
+                subject=spec.common_name,
+                fingerprint=None,
+                command=None,
+                detail=san_problem,
+            )
+            return rejected
+
+        req_argv: list = [cfg.openssl_cli, "req"]
+        req_argv.extend(newkey_args)
+        req_argv.extend([
             "-nodes",
             "-keyout", key_path,
             "-out", csr_path,
             "-subj", subject,
-        ]
+        ])
+        if san_value is not None:
+            # The names go into the request; the signing step below
+            # copies the extension into the certificate.
+            req_argv.extend(["-addext", san_value])
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -1018,6 +1114,8 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
             "-signkey", key_path,
             "-out", cert_path,
         ]
+        if san_value is not None:
+            sign_argv.extend(["-copy_extensions", "copy"])
         sign_result = self._runner.run(
             list(sign_argv),
             elevated=self._config.elevated,
@@ -1049,6 +1147,12 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
     ) -> UbuntuCertIssuanceActionResult:
         """
             Re-sign the existing CSR against the existing key.
+
+            ``-copy_extensions copy`` carries the CSR's extensions (the
+            subjectAltName written at request time) into the renewed
+            certificate; without it ``openssl x509 -req`` drops them.
+            The option needs OpenSSL 3.0 and is harmless for a CSR
+            without extensions.
         """
         cfg = self._typed_config()
         cert_path = self._alias_path(alias=alias)
@@ -1062,6 +1166,7 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
             "-in", csr_path,
             "-signkey", key_path,
             "-out", cert_path,
+            "-copy_extensions", "copy",
         ]
 
         if self._config.dry_run:
@@ -1138,6 +1243,7 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
             info = self._read_cert_info_for_alias(
                 alias=alias,
                 path=full_path,
+                elevated=False,
             )
             if info is not None:
                 rtnval.append(info)
@@ -1179,12 +1285,16 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         rtnval = "{}/{}.csr".format(cfg.cert_dir, alias)
         return rtnval
 
-    def _read_file(self, *, path: str) -> Optional[str]:
+    def _read_file(self, *, path: str, elevated: bool) -> Optional[str]:
         """
-            Read a file via ``cat`` without elevation.
+            Read a file via ``cat``.
+
+            :param path: The absolute path to read.
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation when the read feeds a write.
         """
         command = [_CAT, path]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval: Optional[str] = None
             return rtnval
@@ -1214,14 +1324,19 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
         *,
         alias: str,
         path: str,
+        elevated: bool,
     ) -> Optional[UbuntuCertificateInfo]:
         """
             Parse one certificate file into an
             :class:`UbuntuCertificateInfo`.  Returns ``None`` when the
             file is absent.
+
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation when the read feeds a write
+                             (request / renew / revoke).
         """
         cfg = self._typed_config()
-        cert_content = self._read_file(path=path)
+        cert_content = self._read_file(path=path, elevated=elevated)
         if cert_content is None:
             rtnval: Optional[UbuntuCertificateInfo] = None
             return rtnval
@@ -1252,7 +1367,7 @@ class UbuntuCertificateIssuanceManager(BaseFeatureManager):
             "-issuer",
             "-serial",
         ]
-        run_result = self._runner.run(list(text_command), elevated=False)
+        run_result = self._runner.run(list(text_command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval = None
             return rtnval
@@ -1654,6 +1769,109 @@ def _format_subject(*, common_name: str) -> str:
         :returns: A string like ``"/CN=<cn>"``.
     """
     rtnval = "/CN={}".format(common_name)
+    return rtnval
+
+
+def _format_newkey_args(
+    *,
+    key_algorithm: str,
+    key_length: int,
+) -> Optional[list]:
+    """
+        Build the ``-newkey`` arguments of ``openssl req``.
+
+        RSA (and any other algorithm sized in bits) uses
+        ``-newkey <algorithm>:<bits>``.  EC keys are selected by
+        curve: ``-newkey ec -pkeyopt ec_paramgen_curve:<curve>``.
+
+        :param key_algorithm: ``"RSA"`` or ``"EC"``.
+        :param key_length: Key size in bits.
+
+        :returns: The argument list, or ``None`` for an EC key length
+                  that has no standard curve.
+    """
+    algorithm = key_algorithm.lower()
+    if algorithm != "ec":
+        rtnval: Optional[list] = [
+            "-newkey", "{}:{}".format(algorithm, key_length),
+        ]
+        return rtnval
+
+    curve = _EC_CURVE_BY_KEY_LENGTH.get(key_length)
+    if curve is None:
+        rtnval = None
+        return rtnval
+    rtnval = [
+        "-newkey", "ec",
+        "-pkeyopt", "ec_paramgen_curve:{}".format(curve),
+    ]
+    return rtnval
+
+
+def _is_ip_literal(*, name: str) -> bool:
+    """
+        Tell whether a subject alternative name is an IP address
+        literal rather than a DNS name.
+
+        :param name: The name.
+
+        :returns: True for an IPv4 or IPv6 literal.
+    """
+    if ":" in name:
+        rtnval = True
+        return rtnval
+    parts = name.split(".")
+    rtnval = len(parts) == 4 and all(part.isdigit() for part in parts)
+    return rtnval
+
+
+def _find_san_problem(*, common_name: str, sans: list) -> Optional[str]:
+    """
+        Check the names that go into the ``subjectAltName`` value: a
+        comma, whitespace or line break in a name would add entries
+        of its own.
+
+        :param common_name: The certificate's common name.
+        :param sans: The SAN list.
+
+        :returns: ``None`` when valid; an error-message string when
+                  not.
+    """
+    for name in [common_name] + list(sans):
+        if not isinstance(name, str) or len(name) == 0:
+            rtnval: Optional[str] = "subject alternative names must be strings"
+            return rtnval
+        for character in name:
+            if character == "," or character.isspace() or ord(character) < 32:
+                rtnval = (
+                    "subject alternative name {!r} must not contain "
+                    "commas, whitespace or control characters".format(name)
+                )
+                return rtnval
+
+    rtnval = None
+    return rtnval
+
+
+def _format_openssl_san_value(*, common_name: str, sans: list) -> str:
+    """
+        Build the ``-addext`` value carrying the common name and every
+        SAN, e.g. ``subjectAltName=DNS:h.example,DNS:alt.example``.
+
+        :param common_name: The certificate's common name.
+        :param sans: The SAN list.
+
+        :returns: The ``subjectAltName=...`` extension string.
+    """
+    entries: list = []
+    for name in [common_name] + list(sans):
+        if _is_ip_literal(name=name):
+            entry = "IP:{}".format(name)
+        else:
+            entry = "DNS:{}".format(name)
+        if entry not in entries:
+            entries.append(entry)
+    rtnval = "subjectAltName={}".format(",".join(entries))
     return rtnval
 
 

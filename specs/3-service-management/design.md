@@ -272,7 +272,7 @@ it can call `get_service_status` per service).
 | `reload_daemon` | never skips | — |
 
 Every idempotency probe calls `get_service_status` which does NOT pass
-`elevated=True` regardless of the config (reads never elevate, and the probe is a
+`elevated=True` regardless of the config (read verbs never elevate, and the probe is a
 read).
 
 ---
@@ -464,7 +464,7 @@ invoked with `elevated=True`.
 
 **Validates: Requirements 13.2**
 
-### Property 25: Reads Do Not Elevate
+### Property 25: Read Verbs Do Not Elevate
 
 *For any* read or idempotency-probe call, the runner is NEVER invoked with
 `elevated=True`.

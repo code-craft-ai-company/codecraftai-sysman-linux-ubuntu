@@ -19,10 +19,15 @@
         fields.
 
     Elevation policy:
-        Every write verb honours ``config.elevated``.  Reads
+        Every write verb honours ``config.elevated``.  Read verbs
         (``get_user_quota``, ``get_group_quota``, ``list_quotas``,
-        ``get_quota_status``, the ``findmnt`` mount probe) NEVER
-        elevate, regardless of the config.
+        ``get_quota_status``) NEVER elevate, regardless of the config;
+        neither does the ``findmnt`` mount probe.  The state probes a
+        write verb runs before writing (``quotaon -pug`` for
+        ``enable_quotas`` / ``disable_quotas``, ``quota -u/-g`` for
+        ``set_user_quota`` / ``set_group_quota``) feed the write and
+        run with its elevation (another user's quota is visible to
+        root only).
 
     Mount validation:
         Every write verb calls ``_resolve_fstype(mountpoint)``
@@ -32,7 +37,7 @@
         runner call.
 
     Idempotency:
-        * ``enable_quotas``: SKIPPED when ``quotaon -p`` already
+        * ``enable_quotas``: SKIPPED when ``quotaon -pug`` already
           reports both user and group quotas on.
         * ``disable_quotas``: SKIPPED when both already off.
         * ``set_user_quota`` / ``set_group_quota``: SKIPPED when
@@ -349,7 +354,9 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
 
         self._resolve_fstype(mountpoint=mountpoint)
 
-        current_status = self.get_quota_status(mountpoint=mountpoint)
+        current_status = self._get_quota_status(
+            mountpoint=mountpoint, elevated=self._config.elevated,
+        )
         if current_status.user_quotas_active and current_status.group_quotas_active:
             skipped = UbuntuQuotaActionResult(
                 status=UbuntuQuotaActionStatus.SKIPPED,
@@ -408,7 +415,9 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
 
         self._resolve_fstype(mountpoint=mountpoint)
 
-        current_status = self.get_quota_status(mountpoint=mountpoint)
+        current_status = self._get_quota_status(
+            mountpoint=mountpoint, elevated=self._config.elevated,
+        )
         already_off = (
             not current_status.user_quotas_active
             and not current_status.group_quotas_active
@@ -522,6 +531,7 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
             mountpoint=mountpoint,
             principal=user,
             principal_kind=UbuntuQuotaPrincipalKind.USER,
+            elevated=False,
         )
         return rtnval
 
@@ -547,6 +557,7 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
             mountpoint=mountpoint,
             principal=group,
             principal_kind=UbuntuQuotaPrincipalKind.GROUP,
+            elevated=False,
         )
         return rtnval
 
@@ -587,20 +598,47 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
     ) -> UbuntuQuotaStatus:
         """
             Query mountpoint-wide quota enforcement state via
-            ``quotaon -p <mountpoint>`` and best-effort
+            ``quotaon -pug <mountpoint>`` and best-effort
             ``findmnt`` for ``filesystem_type``.
+
+            ``quotaon -p`` prints one ``... is on`` / ``... is off``
+            line per requested quota type (without ``-u`` / ``-g``
+            only the user line, quotaon(8)) and its exit status
+            counts the types that are ON, so the state is decided from
+            the printed lines and a non-zero exit is not an error.
 
             :param mountpoint: The filesystem mountpoint.
 
             :returns: The :class:`UbuntuQuotaStatus`.
 
-            :raises UbuntuQuotaQueryError: when ``quotaon -p``
-                exits non-zero.
+            :raises UbuntuQuotaQueryError: when ``quotaon -pug``
+                prints no user or group state line.
         """
-        command = [_QUOTAON, "-p", mountpoint]
-        run_result = self._runner.run(list(command), elevated=False)
+        rtnval = self._get_quota_status(mountpoint=mountpoint, elevated=False)
+        return rtnval
 
-        if run_result.exit_code != 0:
+    def _get_quota_status(
+        self,
+        *,
+        mountpoint: str,
+        elevated: bool,
+    ) -> UbuntuQuotaStatus:
+        """
+            Implementation of :meth:`get_quota_status`.  The read verb
+            runs it without elevation; the probe of a write verb
+            passes the write's elevation.
+
+            :param mountpoint: The filesystem mountpoint.
+            :param elevated: Elevation for ``quotaon -pug``.
+
+            :returns: The :class:`UbuntuQuotaStatus`.
+
+            :raises UbuntuQuotaQueryError: As :meth:`get_quota_status`.
+        """
+        command = [_QUOTAON, "-pug", mountpoint]
+        run_result = self._runner.run(list(command), elevated=elevated)
+
+        if not _quotaon_state_printed(stdout=run_result.stdout):
             raise UbuntuQuotaQueryError(
                 command=command,
                 exit_code=run_result.exit_code,
@@ -762,6 +800,7 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
             mountpoint=mountpoint,
             principal=principal,
             principal_kind=principal_kind,
+            elevated=self._config.elevated,
         )
         if current is not None:
             soft_matches = current.soft_bytes == soft_bytes
@@ -791,6 +830,7 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
         mountpoint: str,
         principal: str,
         principal_kind: UbuntuQuotaPrincipalKind,
+        elevated: bool,
     ) -> Optional[UbuntuQuotaInfo]:
         """
             Shared implementation of :meth:`get_user_quota` and
@@ -799,6 +839,8 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
             :param mountpoint: Filesystem mountpoint.
             :param principal: Username or group name.
             :param principal_kind: Which kind.
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation when the probe feeds a write.
         """
         if principal_kind is UbuntuQuotaPrincipalKind.USER:
             kind_flag = "-u"
@@ -806,7 +848,7 @@ class UbuntuFilesystemQuotasManager(BaseFeatureManager):
             kind_flag = "-g"
 
         command = [_QUOTA, kind_flag, principal]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
 
         # ``quota`` returns 0 when the principal has at least one
         # row, 1 when no quotas are defined on the host at all,
@@ -1138,12 +1180,32 @@ def _build_quota_info_from_repquota_row(
     return rtnval
 
 
+def _quotaon_state_printed(*, stdout: str) -> bool:
+    """
+        Tell whether ``quotaon -p`` output holds at least one user or
+        group state line (``user quota on ... is on|off``).
+
+        :param stdout: Raw quotaon stdout.
+
+        :returns: True when a state line was printed.
+    """
+    rtnval = False
+    for raw_line in stdout.splitlines():
+        stripped = raw_line.strip().lower()
+        if stripped.startswith("user quota") or stripped.startswith(
+            "group quota",
+        ):
+            rtnval = True
+            break
+    return rtnval
+
+
 def _parse_quotaon_status(
     *,
     stdout: str,
 ) -> tuple[bool, bool]:
     """
-        Parse ``quotaon -p <mountpoint>`` output and return
+        Parse ``quotaon -pug <mountpoint>`` output and return
         ``(user_active, group_active)``.
 
         Output rows look like::

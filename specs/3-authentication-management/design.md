@@ -40,7 +40,7 @@ Red Hat — both use PAM — but the *orchestrator* differs:
 | Profile registry | `/usr/share/pam-configs/<name>` | `/usr/share/authselect/profiles/<name>` | (none) | LSA `Authentication Packages` MULTI_SZ |
 | Method enable | `pam-auth-update --enable <name>` | `authselect enable-feature <name>` | edit stack file | add to MULTI_SZ |
 | Method disable | `pam-auth-update --disable <name>` | `authselect disable-feature <name>` | comment line | remove from MULTI_SZ |
-| Method enumeration | `pam-auth-update --list` | `authselect list-features` | parse `/etc/pam.d/` | `Get-ItemProperty 'HKLM:\...\Lsa'` |
+| Method enumeration | profiles in `/usr/share/pam-configs` matched against `/etc/pam.d/common-*` | `authselect list-features` | parse `/etc/pam.d/` | `Get-ItemProperty 'HKLM:\...\Lsa'` |
 | Validation | re-parse (no canonical tool) | `authselect check` | re-parse | `secedit /validate` |
 | Subsystem identifier | PAM service name | PAM service name | PAM service name | LOGON / NETWORK / etc. |
 | Stack entry shape | `module_type control module_path [args]` | identical | identical | `policy_key = policy_value` (registry / secpol INI) |
@@ -90,7 +90,7 @@ documented seam):
 |                   ICommandRunner                             |
 |  cat /etc/pam.d/<svc>          (read; not elevated)          |
 |  ls -1 /usr/share/pam-configs  (read; not elevated)          |
-|  pam-auth-update --list        (read; not elevated)          |
+|  cat /etc/pam.d/common-*       (read; not elevated)          |
 |  pam-auth-update --enable X    (write; elevated)             |
 |  pam-auth-update --disable X   (write; elevated)             |
 |  tee /etc/pam.d/<svc>          (write; elevated; stdin=...)  |
@@ -109,7 +109,7 @@ documented seam):
 |---|---|---|---|
 | `get_auth_config(subsystem)` | read | `cat /etc/pam.d/<svc>` | no |
 | `set_auth_config(subsystem, config)` | write | `tee /etc/pam.d/<svc>` | yes |
-| `list_auth_methods()` | read | `pam-auth-update --list`, `ls -1 /usr/share/pam-configs` | no |
+| `list_auth_methods()` | read | `ls -1 /usr/share/pam-configs`, `cat` of each profile and of `/etc/pam.d/common-*` | no |
 | `enable_method(name)` | write | `pam-auth-update --enable <name>` | yes |
 | `disable_method(name)` | write | `pam-auth-update --disable <name>` | yes |
 | `validate_auth_config(subsystem)` | read | `cat /etc/pam.d/<svc>` + parser | no |
@@ -242,23 +242,31 @@ not in the canonical enum (e.g. `polkit-1`, `passwd`, `chsh`,
 
 ### `list_auth_methods()`
 
-1. Run `pam-auth-update --list` with `elevated=False`.
-2. Parse output into `dict[str, bool]` (name → enabled).
-3. Run `ls -1 /usr/share/pam-configs` with `elevated=False` to
+`pam-auth-update` has no listing option (it accepts only `--package`,
+`--remove`, `--enable`, `--disable`, `--force` and `--root`; any other
+argument starts a normal run), so the enabled state is derived from
+the files it generates.
+
+1. Run `ls -1 /usr/share/pam-configs` with `elevated=False` to
    enumerate registered profile files.
-4. For each profile name, run `cat /usr/share/pam-configs/<name>`
-   and extract `Name:` and `Description:` keys via
-   `_parse_pam_config_profile`.
-5. Merge: every profile becomes one `UbuntuAuthMethodInfo`. Names
-   that appeared in the `--list` output get `enabled` from there;
-   names that did not appear get `enabled=False`.
-6. When step 1 fails, fall through to step 3 only and synthesise
-   every record with `enabled=False`.
+2. For each profile name, run `cat /usr/share/pam-configs/<name>`
+   and parse it via `_parse_pam_config_profile` (`Name:` and the
+   module bodies).
+3. For each body type the profile defines (`Auth`, `Account`,
+   `Session`, `Password`, with their `-Initial` variants), read the
+   matching `/etc/pam.d/common-<type>` once and collect the module
+   basenames it references.
+4. The profile is `enabled` when every module its bodies name is
+   present in the matching file.  A missing file counts as empty; a
+   file that cannot be read leaves the state unknown (reported
+   `enabled=False`).
 
 ### `enable_method(name)` / `disable_method(name)`
 
-Symmetric. The probing step uses `list_auth_methods()` (cached for
-the call). Idempotency rules are spelled out in §Requirements.
+Symmetric. The probing step is the `list_auth_methods()` derivation
+run with the write's elevation (cached for the call).  `disable_method`
+does not skip a profile whose state is unknown.  Idempotency rules are
+spelled out in §Requirements.
 
 ### `validate_auth_config(subsystem)`
 
@@ -315,33 +323,6 @@ removes them. The contract treats the user's submitted
 
 ---
 
-## `pam-auth-update --list` Output Parser
-
-`pam-auth-update --list` (Ubuntu 22.04+) emits two columns separated
-by tabs / runs of whitespace, with a header row:
-
-```
-PAM configurations available:
-unix         Unix authentication                       [Enabled]
-krb5         Kerberos authentication                   [Disabled]
-sss          SSS authentication                        [Enabled]
-ldap         LDAP authentication                       [Disabled]
-```
-
-Older releases emit a different format; the parser is tolerant of
-both:
-
-- Trim leading whitespace.
-- Skip blank lines and any line starting with the literal `PAM`
-  banner.
-- The first token is the profile `name`.
-- The trailing token determines the enabled state:
-  `[Enabled]` / `Enabled` / `enabled` → `True`. Otherwise `False`.
-- Everything between the first token and the trailing state is the
-  description.
-
----
-
 ## `/usr/share/pam-configs/<name>` Profile-File Parser
 
 Profile files are a simple key-value format:
@@ -390,8 +371,8 @@ Every mutating entry point follows the same shape:
 5. **Stack ordering.** The PAM stack render preserves entry order
    verbatim — order is semantically significant in PAM.
 6. **Profile registry.** `list_auth_methods` always surfaces every
-   profile registered under `/usr/share/pam-configs/`, even when
-   `pam-auth-update --list` fails.
+   profile registered under `/usr/share/pam-configs/`, even when a
+   `common-*` file cannot be read.
 
 ---
 
@@ -407,8 +388,9 @@ by argv tuple and assert:
 - `DRY_RUN` short-circuits the runner,
 - stderr surfaces in `FAILED` results,
 - the PAM parser handles `@include`,
-- the `pam-auth-update --list` parser handles both old and new
-  formats.
+- the enabled state follows the modules present in the
+  `/etc/pam.d/common-*` files, and `pam-auth-update` is never run by
+  a read.
 
 No live system or `sudo` access required.
 
@@ -461,9 +443,9 @@ enabled"`.
 ## `pam-auth-update` Behaviour Caveats
 
 `pam-auth-update` is a Debian-native tool. Its behaviour varies
-slightly across Ubuntu releases. The pilot accommodates the two
-output schemas described in the §`pam-auth-update --list` Output
-Parser section and additionally:
+slightly across Ubuntu releases. The pilot reads the enabled state
+from the generated `common-*` files (the tool has no listing option)
+and additionally:
 
 - **Apt hook integration.** On most installs `pam-auth-update`
   runs automatically as a `dpkg` post-install hook for any
@@ -538,8 +520,8 @@ verbs do not need to follow them.
   `apply_changes` verb. Coordinators that target multiple OSes
   should treat `apply_changes` as a no-op call on Ubuntu.
 - **`get_method_status` verb.** The contract defines a
-  `get_method_status(name)` read. Ubuntu's `pam-auth-update --list`
-  is the only addressable method-state surface and there is no
+  `get_method_status(name)` read. The generated `/etc/pam.d/common-*`
+  files are the only addressable method-state surface and there is no
   cheap per-method probe — every list call enumerates every
   registered profile. The Ubuntu manager exposes the data via
   `list_auth_methods()` only; callers that want a single record

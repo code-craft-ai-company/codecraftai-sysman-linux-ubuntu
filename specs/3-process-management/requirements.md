@@ -26,7 +26,7 @@ This feature mixes **read** verbs (`list_processes`, `get_process`,
 - Writes are dry-run-aware and idempotent where the verb's nature
   permits.  They never raise on failure; failures surface as
   `UbuntuProcessActionResult` records with `status=FAILED`.
-- Reads never elevate.  They raise `UbuntuProcessQueryError` for
+- Read verbs never elevate.  They raise `UbuntuProcessQueryError` for
   unexpected failures; an unknown PID on `get_process` surfaces as
   `None` rather than an exception.
 - Writes elevate when `config.elevated=True`.  The runner is

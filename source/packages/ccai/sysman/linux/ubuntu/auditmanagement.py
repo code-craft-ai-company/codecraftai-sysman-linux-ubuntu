@@ -16,8 +16,11 @@
     Elevation policy:
         Every write verb (``add_rule``, ``remove_rule``,
         ``enable_auditing``, ``disable_auditing``) honours
-        ``config.elevated``.  Reads (``list_rules``,
-        ``get_audit_status``, ``search_events``) never elevate.
+        ``config.elevated``.  Read verbs (``list_rules``,
+        ``get_audit_status``, ``search_events``) never elevate.  The
+        probes a write verb runs before it writes (``auditctl -l``,
+        ``auditctl -s`` and the rules.d drop-in read, all root-only)
+        run with the write's elevation.
 
     Rule-identifier mapping:
         On Ubuntu the abstract ``rule_id`` maps to the audit rule's
@@ -62,6 +65,10 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
+from ccai.sysman.linux.ubuntu.writesafety import read_failure_means_missing
 
 
 _AUDITCTL = "auditctl"
@@ -350,6 +357,26 @@ class UbuntuAuditManager(BaseFeatureManager):
     status_class = UbuntuAuditActionStatus
     feature_name = "audit-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuAuditManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuAuditManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs
     # ------------------------------------------------------------------
@@ -370,8 +397,23 @@ class UbuntuAuditManager(BaseFeatureManager):
                                             non-zero with a non-empty
                                             stderr.
         """
+        rtnval = self._list_rules(elevated=False)
+        return rtnval
+
+    def _list_rules(self, *, elevated: bool) -> list:
+        """
+            Implementation of :meth:`list_rules`.  The read verb runs it
+            without elevation; the probes of a write verb pass the
+            write's elevation.
+
+            :param elevated: Elevation for ``auditctl -l`` and the
+                             drop-in read.
+
+            :returns: As :meth:`list_rules`.
+            :raises UbuntuAuditQueryError: As :meth:`list_rules`.
+        """
         list_command = [_AUDITCTL, "-l"]
-        list_result = self._runner.run(list(list_command), elevated=False)
+        list_result = self._runner.run(list(list_command), elevated=elevated)
         if list_result.exit_code != 0 and len(list_result.stderr.strip()) > 0:
             raise UbuntuAuditQueryError(
                 command=list_command,
@@ -382,7 +424,9 @@ class UbuntuAuditManager(BaseFeatureManager):
         runtime_rules = _parse_auditctl_list(text=list_result.stdout)
 
         persistent_path = self._dropin_path()
-        persistent_text = self._read_file(path=persistent_path)
+        persistent_text = self._read_file(
+            path=persistent_path, elevated=elevated,
+        )
         persistent_rules: list = []
         if persistent_text is not None:
             persistent_rules = _parse_rules_file(
@@ -410,8 +454,22 @@ class UbuntuAuditManager(BaseFeatureManager):
                                             non-zero with a non-empty
                                             stderr.
         """
+        rtnval = self._get_audit_status(elevated=False)
+        return rtnval
+
+    def _get_audit_status(self, *, elevated: bool) -> UbuntuAuditStatus:
+        """
+            Implementation of :meth:`get_audit_status`.  The read verb
+            runs it without elevation; the probe of a write verb passes
+            the write's elevation.
+
+            :param elevated: Elevation for ``auditctl -s``.
+
+            :returns: As :meth:`get_audit_status`.
+            :raises UbuntuAuditQueryError: As :meth:`get_audit_status`.
+        """
         command = [_AUDITCTL, "-s"]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0 and len(run_result.stderr.strip()) > 0:
             raise UbuntuAuditQueryError(
                 command=command,
@@ -525,23 +583,45 @@ class UbuntuAuditManager(BaseFeatureManager):
         # spec.persistent is True.  We do this regardless of whether
         # the runtime add succeeded so that next-boot policy is
         # consistent with the caller's intent.
+        #
+        # ``augenrules --load`` rebuilds the runtime rule set from
+        # rules.d, so it is only run once the drop-in is known to hold
+        # the rule; reloading after a failed write would flush the
+        # rule that was just added at runtime.
+        persist_failure: Optional[tuple] = None
         if spec.persistent:
-            self._append_to_dropin(rule_line=rule_line)
-            reload_command = [_AUGENRULES, "--load"]
-            self._runner.run(
-                list(reload_command),
-                elevated=self._config.elevated,
-            )
+            persist_failure = self._append_to_dropin(rule_line=rule_line)
+            if persist_failure is None:
+                reload_command = [_AUGENRULES, "--load"]
+                reload_result = self._runner.run(
+                    list(reload_command),
+                    elevated=self._config.elevated,
+                )
+                if reload_result.exit_code != 0:
+                    persist_failure = (
+                        reload_command, reload_result,
+                        "augenrules --load failed",
+                    )
+
+        # The verb succeeded only when every step did.  The first
+        # failing step supplies the exit code, output and command.
+        final_command = runtime_command
+        final_result = run_result
+        final_message: Optional[str] = None
+        if run_result.exit_code == 0 and persist_failure is not None:
+            mapped_status = UbuntuAuditActionStatus.FAILED
+            final_command, final_result, final_message = persist_failure
 
         rtnval = UbuntuAuditActionResult(
             status=mapped_status,
             detail=spec.key,
-            exit_code=run_result.exit_code,
-            stdout=run_result.stdout,
-            stderr=run_result.stderr,
-            command=list(runtime_command),
+            exit_code=final_result.exit_code,
+            stdout=final_result.stdout,
+            stderr=final_result.stderr,
+            command=list(final_command),
             rule_id=spec.key,
             rule_key=spec.key,
+            message=final_message,
         )
         return rtnval
 
@@ -552,18 +632,20 @@ class UbuntuAuditManager(BaseFeatureManager):
         """
             Remove an audit rule by ``rule_id`` (the ``-k`` key).
 
-            For each runtime rule whose key matches ``rule_id`` the
-            manager issues ``auditctl -d`` against the original argv
-            with the leading action token swapped from ``-w`` /
-            ``-a`` to ``-W`` / ``-d`` as appropriate.  When no
-            matching runtime rule is present the verb returns
-            ``SKIPPED``.
+            Dispatches ``auditctl -D -k <rule_id>``, which deletes
+            every runtime rule and watch carrying that key
+            (auditctl(8): ``-D`` "can take a key option"; ``-d`` needs
+            the exact ``list,action`` rule and cannot delete by key).
+            The matching line is then removed from the drop-in and
+            ``augenrules --load`` refreshes the persistent store.  When
+            the rule is present in neither the runtime set nor the
+            drop-in the verb returns ``SKIPPED``.
 
             :param rule_id: The ``-k`` key of the rule to remove.
 
             :returns: The :class:`UbuntuAuditActionResult`.
         """
-        delete_command = [_AUDITCTL, "-d", "-k", rule_id]
+        delete_command = [_AUDITCTL, "-D", "-k", rule_id]
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -574,7 +656,7 @@ class UbuntuAuditManager(BaseFeatureManager):
             )
             return dry
 
-        existing_rules = self._safe_runtime_rules()
+        existing_rules, runtime_probe_ok = self._probe_runtime_rules()
         match_found = False
         for rule in existing_rules:
             if rule.key == rule_id:
@@ -585,8 +667,17 @@ class UbuntuAuditManager(BaseFeatureManager):
             # Also probe the on-disk drop-in.  When the rule lives
             # only in the persistent store we still want to remove
             # it from the drop-in to honour the caller's intent.
-            persistent_text = self._read_file(path=self._dropin_path())
-            if persistent_text is None or rule_id not in persistent_text:
+            #
+            # "Not present" is only a valid answer when both probes
+            # could be evaluated.  A probe that failed (for example
+            # for lack of privilege) says nothing about the rule, so
+            # the removal is dispatched instead of being skipped.
+            persistent_text, dropin_failure = self._read_dropin_for_write()
+            probes_conclusive = runtime_probe_ok and dropin_failure is None
+            in_dropin = (
+                persistent_text is not None and rule_id in persistent_text
+            )
+            if probes_conclusive and not in_dropin:
                 skipped = self._build_result(
                     status=UbuntuAuditActionStatus.SKIPPED,
                     rule_id=rule_id,
@@ -607,23 +698,41 @@ class UbuntuAuditManager(BaseFeatureManager):
             mapped_status = UbuntuAuditActionStatus.FAILED
 
         # Persistence: rewrite the drop-in with any matching line
-        # removed, then ``augenrules --load`` to refresh.
-        self._remove_from_dropin(rule_id=rule_id)
-        reload_command = [_AUGENRULES, "--load"]
-        self._runner.run(
-            list(reload_command),
-            elevated=self._config.elevated,
-        )
+        # removed, then ``augenrules --load`` to refresh.  The reload
+        # is skipped when the drop-in could not be rewritten: it would
+        # load the rule straight back from the persistent store.
+        persist_failure = self._remove_from_dropin(rule_id=rule_id)
+        if persist_failure is None:
+            reload_command = [_AUGENRULES, "--load"]
+            reload_result = self._runner.run(
+                list(reload_command),
+                elevated=self._config.elevated,
+            )
+            if reload_result.exit_code != 0:
+                persist_failure = (
+                    reload_command, reload_result,
+                    "augenrules --load failed",
+                )
+
+        # The verb succeeded only when every step did.  The first
+        # failing step supplies the exit code, output and command.
+        final_command = delete_command
+        final_result = run_result
+        final_message: Optional[str] = None
+        if run_result.exit_code == 0 and persist_failure is not None:
+            mapped_status = UbuntuAuditActionStatus.FAILED
+            final_command, final_result, final_message = persist_failure
 
         rtnval = UbuntuAuditActionResult(
             status=mapped_status,
             detail=rule_id,
-            exit_code=run_result.exit_code,
-            stdout=run_result.stdout,
-            stderr=run_result.stderr,
-            command=list(delete_command),
+            exit_code=final_result.exit_code,
+            stdout=final_result.stdout,
+            stderr=final_result.stderr,
+            command=list(final_command),
             rule_id=rule_id,
             rule_key=rule_id,
+            message=final_message,
         )
         return rtnval
 
@@ -802,17 +911,19 @@ class UbuntuAuditManager(BaseFeatureManager):
         )
         return rtnval
 
-    def _read_file(self, *, path: str) -> Optional[str]:
+    def _read_file(self, *, path: str, elevated: bool) -> Optional[str]:
         """
             Read a file via ``cat``.
 
             :param path: The absolute path to read.
+            :param elevated: Elevation for the read (the write's
+                             elevation when the read feeds a write).
 
             :returns: The file contents on success; ``None`` when the
                       file is missing or unreadable.
         """
         command = ["cat", path]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval: Optional[str] = None
             return rtnval
@@ -829,7 +940,7 @@ class UbuntuAuditManager(BaseFeatureManager):
                       when the read failed.
         """
         try:
-            rtnval = self.list_rules()
+            rtnval = self._list_rules(elevated=self._config.elevated)
         except UbuntuAuditQueryError:
             rtnval = []
         return rtnval
@@ -844,12 +955,66 @@ class UbuntuAuditManager(BaseFeatureManager):
                       ``None`` when the read failed.
         """
         try:
-            rtnval: Optional[UbuntuAuditStatus] = self.get_audit_status()
+            rtnval: Optional[UbuntuAuditStatus] = self._get_audit_status(
+                elevated=self._config.elevated,
+            )
         except UbuntuAuditQueryError:
             rtnval = None
         return rtnval
 
-    def _append_to_dropin(self, *, rule_line: str) -> None:
+    def _probe_runtime_rules(self) -> tuple:
+        """
+            Return the runtime rule list together with whether the
+            probe could be evaluated, so a caller can tell "no such
+            rule" apart from "the rule list could not be read".
+
+            :returns: ``(rules, probe_ok)``.  ``rules`` is empty and
+                      ``probe_ok`` False when the read failed.
+        """
+        try:
+            rules = self._list_rules(elevated=self._config.elevated)
+            probe_ok = True
+        except UbuntuAuditQueryError:
+            rules = []
+            probe_ok = False
+        rtnval = (rules, probe_ok)
+        return rtnval
+
+    def _read_dropin_for_write(self) -> tuple:
+        """
+            Read the manager-owned drop-in ahead of rewriting it.
+
+            A missing file is an empty starting point.  A read that
+            failed for any other reason (the rules.d files are
+            readable by root only) leaves the content unknown, and the
+            caller must not rebuild the file from nothing: every rule
+            persisted earlier would be dropped.  The read feeds the
+            write, so it runs with the write's elevation.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is ``(command, run_result, message)``
+                      when the content could not be determined, else
+                      ``None``.
+        """
+        command = ["cat", self._dropin_path()]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        failure = (
+            command, run_result,
+            "could not read the rules.d drop-in; it was not rewritten",
+        )
+        rtnval = (None, failure)
+        return rtnval
+
+    def _append_to_dropin(self, *, rule_line: str) -> Optional[tuple]:
         """
             Append ``rule_line`` to the manager-owned drop-in.
 
@@ -859,39 +1024,59 @@ class UbuntuAuditManager(BaseFeatureManager):
 
             :param rule_line: The rule body to append (everything
                               after the ``auditctl`` token).
+
+            :returns: ``None`` when the drop-in holds the rule;
+                      ``(command, run_result, message)`` of the failed
+                      step when it could not be read or written.
         """
         path = self._dropin_path()
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_dropin_for_write()
+        if read_failure is not None:
+            return read_failure
         if existing is None:
             existing = ""
 
         for raw_line in existing.splitlines():
             if raw_line.strip() == rule_line.strip():
-                return
+                return None
 
         if len(existing) > 0 and not existing.endswith("\n"):
             existing = existing + "\n"
         new_body = existing + rule_line + "\n"
 
         write_command = ["tee", path]
-        self._runner.run(
+        write_result = self._runner.run(
             list(write_command),
             elevated=self._config.elevated,
             stdin=new_body,
         )
-        return
+        if write_result.exit_code != 0:
+            rtnval: Optional[tuple] = (
+                write_command, write_result,
+                "writing the rules.d drop-in failed",
+            )
+            return rtnval
+        rtnval = None
+        return rtnval
 
-    def _remove_from_dropin(self, *, rule_id: str) -> None:
+    def _remove_from_dropin(self, *, rule_id: str) -> Optional[tuple]:
         """
             Rewrite the manager-owned drop-in with every line whose
             rendered tokens contain ``-k <rule_id>`` removed.
 
             :param rule_id: The ``-k`` key to strip.
+
+            :returns: ``None`` when the drop-in no longer holds the
+                      rule (or does not exist);
+                      ``(command, run_result, message)`` of the failed
+                      step when it could not be read or written.
         """
         path = self._dropin_path()
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_dropin_for_write()
+        if read_failure is not None:
+            return read_failure
         if existing is None:
-            return
+            return None
 
         kept_lines: list = []
         for raw_line in existing.splitlines():
@@ -909,12 +1094,19 @@ class UbuntuAuditManager(BaseFeatureManager):
             new_body = new_body + "\n"
 
         write_command = ["tee", path]
-        self._runner.run(
+        write_result = self._runner.run(
             list(write_command),
             elevated=self._config.elevated,
             stdin=new_body,
         )
-        return
+        if write_result.exit_code != 0:
+            rtnval: Optional[tuple] = (
+                write_command, write_result,
+                "writing the rules.d drop-in failed",
+            )
+            return rtnval
+        rtnval = None
+        return rtnval
 
     def _build_result(
         self,

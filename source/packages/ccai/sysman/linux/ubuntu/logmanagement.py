@@ -53,6 +53,8 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
 
 _JOURNALCTL = "journalctl"
 _LOGROTATE = "logrotate"
@@ -245,6 +247,26 @@ class UbuntuLogManager(BaseFeatureManager):
     status_class = UbuntuLogActionStatus
     feature_name = "log-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuLogManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuLogManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs
     # ------------------------------------------------------------------
@@ -306,20 +328,25 @@ class UbuntuLogManager(BaseFeatureManager):
     def tail_log(
         self,
         name: str,
-        follow: bool = True,
+        follow: bool = False,
     ) -> Iterator[UbuntuLogEntry]:
         """
-            Stream journal entries for a systemd unit.
+            Yield journal entries for a systemd unit.
 
             Runs ``journalctl -u <name> [-f] --no-pager -o json`` and
-            yields one :class:`UbuntuLogEntry` per JSON line emitted by
-            the runner.  Tests bound the iterator by seeding a finite
-            ``stdout`` payload; in production the ``-f`` flag yields
-            entries until the runner is closed.
+            yields one :class:`UbuntuLogEntry` per JSON line returned
+            by the runner.
+
+            The runner is synchronous: ``run`` returns only once the
+            command has ended, and ``journalctl -f`` never ends.  With
+            ``follow=True`` nothing is yielded until the runner stops
+            the command (its timeout, or the caller closing it), so the
+            default is the backlog-only form.
 
             :param name: The systemd unit name.
-            :param follow: When True, attaches the ``-f`` flag.  When
-                           False, yields the backlog and terminates.
+            :param follow: When True, attaches the ``-f`` flag (see
+                           the note above).  When False (the default),
+                           yields the backlog and terminates.
 
             :returns: A generator of :class:`UbuntuLogEntry`.  Never
                       elevates.

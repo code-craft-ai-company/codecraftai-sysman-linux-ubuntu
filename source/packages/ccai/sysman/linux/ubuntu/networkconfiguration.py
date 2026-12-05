@@ -49,6 +49,10 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
+from ccai.sysman.linux.ubuntu.writesafety import read_failure_means_missing
+
 
 _IP = "ip"
 _HOSTNAME = "hostname"
@@ -190,6 +194,26 @@ class UbuntuNetworkConfigurationManager(BaseFeatureManager):
     status_class = UbuntuNetworkActionStatus
     feature_name = "network-configuration"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuNetworkConfigurationManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuNetworkConfigurationManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs
     # ------------------------------------------------------------------
@@ -291,12 +315,6 @@ class UbuntuNetworkConfigurationManager(BaseFeatureManager):
         """
         path = self._netplan_path()
         prefix = _coerce_prefix(netmask=netmask)
-        desired = _render_netplan(
-            interface=name,
-            address=address,
-            prefix=prefix,
-            gateway=gateway,
-        )
 
         write_command = ["tee", path]
 
@@ -310,7 +328,47 @@ class UbuntuNetworkConfigurationManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._read_file(path=path)
+        # The drop-in is shared by every interface this manager
+        # configures, so the new entry is merged into the existing
+        # document; writing a document with only ``name`` would erase
+        # the static configuration of the other interfaces.
+        read_command = ["cat", path]
+        read_run = self._runner.run(list(read_command), elevated=False)
+        existing: Optional[str] = None
+        if read_run.exit_code == 0:
+            existing = read_run.stdout
+        elif not read_failure_means_missing(run_result=read_run):
+            failed = UbuntuNetworkActionResult(
+                status=UbuntuNetworkActionStatus.FAILED,
+                detail=name,
+                exit_code=read_run.exit_code,
+                stdout=read_run.stdout,
+                stderr=read_run.stderr,
+                command=list(read_command),
+                interface=name,
+                detail_name=address,
+                message="netplan_drop_in_read_failed",
+            )
+            return failed
+
+        desired = _merge_netplan(
+            existing=existing,
+            interface=name,
+            address=address,
+            prefix=prefix,
+            gateway=gateway,
+        )
+        if desired is None:
+            failed = UbuntuNetworkActionResult(
+                status=UbuntuNetworkActionStatus.FAILED,
+                detail=name,
+                command=list(write_command),
+                interface=name,
+                detail_name=address,
+                message="netplan_drop_in_unrecognised",
+            )
+            return failed
+
         if existing is not None and existing == desired:
             skipped = self._build_result(
                 status=UbuntuNetworkActionStatus.SKIPPED,
@@ -920,6 +978,126 @@ def _render_netplan(
 
     body = "\n".join(lines) + "\n"
     return body
+
+
+def _render_netplan_document(*, blocks: list) -> str:
+    """
+        Render a netplan drop-in from ordered ``(interface, body_lines)``
+        blocks.
+
+        :param blocks: Ordered ``(name, lines)`` tuples; every line is
+                       already indented for the ``ethernets`` entry.
+
+        :returns: The full YAML body as a string ending in ``\\n``.
+    """
+    lines: list[str] = []
+    lines.append("network:")
+    lines.append("  version: 2")
+    lines.append("  ethernets:")
+    for block_name, block_lines in blocks:
+        lines.append("    {}:".format(block_name))
+        lines.extend(block_lines)
+
+    body = "\n".join(lines) + "\n"
+    return body
+
+
+def _parse_managed_netplan(*, content: str) -> Optional[list]:
+    """
+        Parse a drop-in previously rendered by this module into its
+        ordered ``(interface, body_lines)`` blocks.
+
+        Only the exact shape :func:`_render_netplan_document` emits is
+        understood (``network:`` / ``version: 2`` / ``ethernets:``
+        followed by four-space-indented interface keys with deeper
+        indented bodies).  Anything else is reported as unrecognised
+        so the caller does not rewrite a file it cannot round-trip.
+
+        :param content: The existing file body.
+
+        :returns: The ordered blocks, or ``None`` when the content is
+                  not in the managed shape.
+    """
+    expected_header = ["network:", "  version: 2", "  ethernets:"]
+    raw_lines = [
+        line.rstrip() for line in content.splitlines()
+        if len(line.strip()) > 0
+    ]
+    if raw_lines[:len(expected_header)] != expected_header:
+        rtnval: Optional[list] = None
+        return rtnval
+
+    blocks: list = []
+    for line in raw_lines[len(expected_header):]:
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 4 and line.endswith(":") and " " not in line.strip():
+            blocks.append((line.strip()[:-1], []))
+            continue
+        if indent >= 6 and len(blocks) > 0:
+            blocks[-1][1].append(line)
+            continue
+        rtnval = None
+        return rtnval
+
+    rtnval = blocks
+    return rtnval
+
+
+def _merge_netplan(
+    *,
+    existing: Optional[str],
+    interface: str,
+    address: str,
+    prefix: int,
+    gateway: Optional[str],
+) -> Optional[str]:
+    """
+        Render the managed drop-in with the ``ethernets`` entry for
+        ``interface`` replaced or added and every other interface's
+        entry kept as it is.
+
+        With no existing content the result is byte-identical to
+        :func:`_render_netplan`.
+
+        :param existing: The current drop-in body, or ``None`` when
+                         the file is missing.
+        :param interface: Kernel ifname.
+        :param address: IPv4 address.
+        :param prefix: Numeric prefix length.
+        :param gateway: Optional default gateway.
+
+        :returns: The full YAML body, or ``None`` when ``existing`` is
+                  not in the shape this module renders.
+    """
+    new_lines: list[str] = []
+    new_lines.append(
+        "      addresses: [{}/{}]".format(address, prefix),
+    )
+    if gateway is not None and len(gateway) > 0:
+        new_lines.append("      gateway4: {}".format(gateway))
+
+    blocks: list = []
+    if existing is not None and len(existing.strip()) > 0:
+        parsed = _parse_managed_netplan(content=existing)
+        if parsed is None:
+            rtnval: Optional[str] = None
+            return rtnval
+        blocks = parsed
+
+    replaced = False
+    merged: list = []
+    for block_name, block_lines in blocks:
+        if block_name == interface:
+            if not replaced:
+                merged.append((interface, new_lines))
+                replaced = True
+            continue
+        merged.append((block_name, block_lines))
+    if not replaced:
+        merged.append((interface, new_lines))
+
+    rtnval = _render_netplan_document(blocks=merged)
+    return rtnval
 
 
 def _parse_ip_addr_json(*, text: str) -> list[UbuntuInterfaceInfo]:

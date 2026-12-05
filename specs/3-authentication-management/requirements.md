@@ -96,20 +96,22 @@ I can decide which to enable or disable.
 
 #### Acceptance Criteria
 
-1. WHEN `list_auth_methods()` is called THE SYSTEM SHALL invoke
-   `pam-auth-update --list` and parse the human-readable output into
-   `UbuntuAuthMethodInfo` records.
-2. THE SYSTEM SHALL also enumerate `/usr/share/pam-configs/` via
-   `ls -1` and parse each profile file's `Name:` and `Description:`
-   keys to populate `description` and `module_path` fields.
-3. THE enabled-state column from `pam-auth-update --list` SHALL be
-   parsed into the `enabled: bool` field; profiles registered but not
-   enabled SHALL be reported with `enabled=False`.
-4. WHEN `pam-auth-update --list` exits non-zero THE SYSTEM SHALL fall
-   back to enumerating `/usr/share/pam-configs/` only and synthesise
-   `UbuntuAuthMethodInfo` records with `enabled=False` for every
-   profile (the fallback documents that the registered set is known
-   but the live state is not).
+1. WHEN `list_auth_methods()` is called THE SYSTEM SHALL enumerate
+   `/usr/share/pam-configs/` via `ls -1` and parse each profile file's
+   `Name:` key and first PAM module into `UbuntuAuthMethodInfo`
+   `description` and `module_path` fields.  `pam-auth-update` has no
+   listing option and SHALL NOT be run by a read.
+2. THE SYSTEM SHALL read the `/etc/pam.d/common-auth`,
+   `common-account`, `common-session` and `common-password` files that
+   `pam-auth-update` generates.
+3. A profile SHALL be reported `enabled=True` when every PAM module its
+   `Auth` / `Account` / `Session` / `Password` bodies (or their
+   `-Initial` variants) name appears in the matching `common-<type>`
+   file; otherwise `enabled=False`.
+4. WHEN a `common-*` file a profile depends on cannot be read (for a
+   reason other than being absent) THE SYSTEM SHALL report that profile
+   with `enabled=False` (the registered set is known but the live
+   state is not).
 5. THE list operation SHALL execute with `elevated=False`.
 
 ---
@@ -123,7 +125,8 @@ next composition.
 #### Acceptance Criteria
 
 1. WHEN `enable_method(name)` is called THE SYSTEM SHALL probe the
-   live state via `list_auth_methods()` and return
+   live state as `list_auth_methods()` does, with the write's
+   elevation, and return
    `status=SKIPPED` when the profile is already `enabled=True`.
 2. WHEN `config.dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN`
    without invoking the runner.
@@ -147,9 +150,10 @@ composition.
 #### Acceptance Criteria
 
 1. WHEN `disable_method(name)` is called THE SYSTEM SHALL probe the
-   live state via `list_auth_methods()` and return
-   `status=SKIPPED` when the profile is already `enabled=False` or
-   absent.
+   live state as `list_auth_methods()` does, with the write's
+   elevation, and return `status=SKIPPED` when the profile is already
+   `enabled=False` or absent.  A profile whose state could not be read
+   is not "already disabled": the disable SHALL be dispatched.
 2. WHEN `config.dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN`
    without invoking the runner.
 3. WHEN the profile is registered and enabled THE SYSTEM SHALL invoke
@@ -236,7 +240,10 @@ write to elevate while reads stay unprivileged.
    `disable_method`).
 2. THE SYSTEM SHALL pass `elevated=False` to the runner for every
    read verb (`get_auth_config`, `list_auth_methods`,
-   `validate_auth_config`).
+   `validate_auth_config`): read verbs never elevate.  The reads a
+   write verb makes before writing (the PAM file `set_auth_config`
+   rewrites, the profile and `common-*` reads of the `enable_method` /
+   `disable_method` probe) SHALL run with the write's elevation.
 3. WHEN `config.elevated=False` (an unusual configuration) THE SYSTEM
    SHALL still pass `elevated=False` for writes — the config controls
    the policy.

@@ -329,8 +329,9 @@ the feature family in this package.
 | `get_queue_status`      | NO — read                                | `mailq` does not require elevation         |
 | `flush_queue`           | YES                                      | `postqueue -f` requires write to spool     |
 
-Reads NEVER pass `elevated=True` — the contract is unambiguous on
-this point.
+Read verbs NEVER pass `elevated=True`.  The `cat` of the aliases file
+that `add_alias` / `remove_alias` rewrite from feeds the write and runs
+with the write's elevation.
 
 ---
 
@@ -409,7 +410,7 @@ surface but are stable across pilots.
   - `get_queue_status` parses representative `mailq` output and
     handles the empty-queue special string.
   - `flush_queue` invokes `postqueue -f`.
-  - Writes elevate when `config.elevated=True`; reads never elevate.
+  - Writes elevate when `config.elevated=True`; read verbs never elevate.
   - Failures surface `exit_code` / `stderr` on the result.
   - `add_alias` maps to `FAILED` when `newaliases` fails after a
     successful `tee`.

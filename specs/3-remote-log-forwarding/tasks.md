@@ -43,7 +43,7 @@ is dispatched through the injected `ICommandRunner`.
     - [x] `test_forwarder` invokes `logger`.
     - [x] `get_forwarder_status` parses on-disk state.
     - [x] Writes elevate when configured.
-    - [x] Reads never elevate.
+    - [x] Read verbs never elevate.
     - [x] Failed command surfaces stderr.
     - [x] TLS spec renders the gtls driver block.
 

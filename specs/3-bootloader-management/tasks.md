@@ -160,7 +160,7 @@ items (`[ ]`) identify remaining work.
 
 - [x] 48. `test_writes_elevate` -- elevation policy.
 
-- [x] 49. `test_reads_never_elevate` -- elevation policy.
+- [x] 49. `test_read_verbs_never_elevate` -- elevation policy.
 
 - [x] 50. `test_failed_command_surfaces_stderr` -- error surface.
 

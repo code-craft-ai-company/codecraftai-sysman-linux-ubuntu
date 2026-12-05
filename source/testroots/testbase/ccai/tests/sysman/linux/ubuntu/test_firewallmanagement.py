@@ -655,10 +655,11 @@ def test_writes_pass_elevated_when_configured():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        query_zone, query_all_zones, and query_state never pass
-        ``elevated=True`` even when the config enables elevation.
+        The read verbs query_zone, query_all_zones, and query_state
+        never pass ``elevated=True`` even when the config enables
+        elevation.
     """
     runner = _MockCommandRunner()
     _seed_status_verbose(runner)
@@ -678,6 +679,29 @@ def test_reads_never_elevate():
     return
 
 
+def test_write_probe_runs_with_the_write_elevation():
+    """
+        The ``ufw status verbose`` idempotency probe of a write verb
+        runs with the write's elevation (ufw refuses to run for a
+        non-root user), and unelevated when the config does not elevate.
+    """
+    for elevated in (True, False):
+        runner = _MockCommandRunner()
+        _seed_status_verbose(runner)
+        manager = UbuntuFirewallManager(
+            runner=runner,
+            config=UbuntuFirewallManagerConfig(elevated=elevated),
+        )
+        manager.add_port(port=8080, protocol="tcp", zone="default")
+        probe_calls = [
+            c for c in runner.calls
+            if c["args"] == ["ufw", "status", "verbose"]
+        ]
+        testbase.assert_equal(len(probe_calls), 1)
+        testbase.assert_equal(probe_calls[0]["elevated"], elevated)
+    return
+
+
 def test_failed_write_returns_failed_with_stderr():
     """
         A non-zero ufw exit code maps to FAILED with stderr.
@@ -694,4 +718,145 @@ def test_failed_write_returns_failed_with_stderr():
     testbase.assert_equal(result.status, UbuntuFirewallActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal(result.stderr, "ERROR: profile not found")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: /etc/services names (MYT-112) and Action column (MYT-479)
+# ----------------------------------------------------------------------
+
+
+_STATUS_VERBOSE_SERVICES_AND_DENY = (
+    "Status: active\n"
+    "Logging: on (low)\n"
+    "Default: deny (incoming), allow (outgoing), disabled (routed)\n"
+    "New profiles: skip\n"
+    "\n"
+    "To                         Action      From\n"
+    "--                         ------      ----\n"
+    "22/tcp                     ALLOW IN    Anywhere\n"
+    "80/tcp                     ALLOW IN    Anywhere\n"
+    "8080/tcp                   DENY IN     Anywhere\n"
+    "9090/tcp                   REJECT IN   Anywhere\n"
+    "53                         ALLOW OUT   Anywhere\n"
+    "2222/tcp                   LIMIT IN    Anywhere\n"
+    "Nginx Full                 DENY IN     Anywhere\n"
+)
+
+
+def test_remove_service_resolves_etc_services_name_to_port():
+    """
+        ``ufw allow http`` is listed as ``80/tcp``; remove_service must
+        resolve the name with ``getent services`` and dispatch the
+        delete instead of returning SKIPPED.
+    """
+    runner = _MockCommandRunner()
+    _seed_status_verbose(runner, payload=_STATUS_VERBOSE_SERVICES_AND_DENY)
+    runner.results[("getent", "services", "http")] = RunResult(
+        exit_code=0, stdout="http                  80/tcp www\n", stderr="",
+    )
+    manager = UbuntuFirewallManager(
+        runner=runner, config=UbuntuFirewallManagerConfig(elevated=True),
+    )
+    result = manager.remove_service(service="http", zone="default")
+    testbase.assert_equal(result.status, UbuntuFirewallActionStatus.SUCCESS)
+    delete_calls = [
+        c for c in runner.calls
+        if c["args"] == ["ufw", "delete", "allow", "http"]
+    ]
+    testbase.assert_equal(len(delete_calls), 1)
+    testbase.assert_equal(delete_calls[0]["elevated"], True)
+    getent_calls = [
+        c for c in runner.calls if c["args"][:1] == ["getent"]
+    ]
+    testbase.assert_equal(len(getent_calls), 1)
+    testbase.assert_equal(getent_calls[0]["elevated"], False)
+    return
+
+
+def test_remove_service_skipped_when_resolved_port_is_not_open():
+    """
+        A service whose resolved port is not allowed stays SKIPPED.
+    """
+    runner = _MockCommandRunner()
+    _seed_status_verbose(runner, payload=_STATUS_VERBOSE_SERVICES_AND_DENY)
+    runner.results[("getent", "services", "https")] = RunResult(
+        exit_code=0, stdout="https                 443/tcp\n", stderr="",
+    )
+    manager = UbuntuFirewallManager(
+        runner=runner, config=UbuntuFirewallManagerConfig(),
+    )
+    result = manager.remove_service(service="https", zone="default")
+    testbase.assert_equal(result.status, UbuntuFirewallActionStatus.SKIPPED)
+    return
+
+
+def test_remove_service_skipped_when_name_cannot_be_resolved():
+    """
+        ``getent services`` exiting 2 (unknown name) keeps the SKIPPED
+        outcome for a name that is not listed.
+    """
+    runner = _MockCommandRunner()
+    _seed_status_verbose(runner, payload=_STATUS_VERBOSE_SERVICES_AND_DENY)
+    runner.results[("getent", "services", "nosuch")] = RunResult(
+        exit_code=2, stdout="", stderr="",
+    )
+    manager = UbuntuFirewallManager(
+        runner=runner, config=UbuntuFirewallManagerConfig(),
+    )
+    result = manager.remove_service(service="nosuch", zone="default")
+    testbase.assert_equal(result.status, UbuntuFirewallActionStatus.SKIPPED)
+    return
+
+
+def test_add_service_skipped_when_resolved_port_is_open():
+    """
+        add_service('ssh') is SKIPPED when 22/tcp is already allowed.
+    """
+    runner = _MockCommandRunner()
+    _seed_status_verbose(runner, payload=_STATUS_VERBOSE_SERVICES_AND_DENY)
+    runner.results[("getent", "services", "ssh")] = RunResult(
+        exit_code=0, stdout="ssh                   22/tcp\n", stderr="",
+    )
+    manager = UbuntuFirewallManager(
+        runner=runner, config=UbuntuFirewallManagerConfig(),
+    )
+    result = manager.add_service(service="ssh", zone="default")
+    testbase.assert_equal(result.status, UbuntuFirewallActionStatus.SKIPPED)
+    return
+
+
+def test_query_zone_ignores_deny_reject_and_outbound_rows():
+    """
+        Only inbound ALLOW / LIMIT rows are reported as open ports or
+        services; DENY, REJECT and ALLOW OUT rows are not.
+    """
+    runner = _MockCommandRunner()
+    _seed_status_verbose(runner, payload=_STATUS_VERBOSE_SERVICES_AND_DENY)
+    manager = UbuntuFirewallManager(
+        runner=runner, config=UbuntuFirewallManagerConfig(),
+    )
+    info = manager.query_zone(zone="default")
+    testbase.assert_equal(info.ports, ["22/tcp", "80/tcp", "2222/tcp"])
+    testbase.assert_equal(info.services, [])
+    return
+
+
+def test_add_port_dispatches_when_port_is_denied():
+    """
+        A DENY row for the port must not make add_port report the port
+        as already open.
+    """
+    runner = _MockCommandRunner()
+    _seed_status_verbose(runner, payload=_STATUS_VERBOSE_SERVICES_AND_DENY)
+    manager = UbuntuFirewallManager(
+        runner=runner, config=UbuntuFirewallManagerConfig(),
+    )
+    result = manager.add_port(port=8080, protocol="tcp", zone="default")
+    testbase.assert_equal(result.status, UbuntuFirewallActionStatus.SUCCESS)
+    allow_calls = [
+        c for c in runner.calls
+        if c["args"] == ["ufw", "allow", "8080/tcp"]
+    ]
+    testbase.assert_equal(len(allow_calls), 1)
     return

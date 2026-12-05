@@ -35,6 +35,8 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
 
 _APT_GET = "apt-get"
 
@@ -178,6 +180,26 @@ class UbuntuRepositoryManager(BaseFeatureManager):
     result_class = UbuntuRepositoryActionResult
     status_class = UbuntuRepositoryActionStatus
     feature_name = "repository-management"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuRepositoryManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuRepositoryManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
 
     # ------------------------------------------------------------------
     # Write verbs

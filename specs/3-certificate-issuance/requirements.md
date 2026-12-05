@@ -94,7 +94,9 @@ without re-stating the original issuance spec.
 2. WHEN `config.backend` is `UbuntuIssuanceBackend.OPENSSL` THE
    SYSTEM SHALL re-issue a self-signed certificate against the
    stored key and CSR via `openssl x509 -req -days
-   <validity_days> -in <csrout> -signkey <keyout> -out <certout>`.
+   <validity_days> -in <csrout> -signkey <keyout> -out <certout>
+   -copy_extensions copy`, so the CSR's subjectAltName survives the
+   renewal (OpenSSL 3.0).
 3. WHEN the alias's existing certificate's remaining validity is
    greater than `config.renew_threshold_days` THE SYSTEM SHALL
    return `status=SKIPPED`.
@@ -287,7 +289,10 @@ without extraneous reissuance, so that scheduled runs are safe.
 1. WHEN `config.dry_run=True` THE SYSTEM SHALL NOT dispatch any
    mutating command (certbot, openssl req/x509, tee, rm).
 2. WHEN `config.elevated=True` THE SYSTEM SHALL dispatch mutating
-   commands elevated.  Reads SHALL NOT elevate.
+   commands elevated.  Read verbs SHALL NOT elevate.  The reads a
+   mutating verb makes before writing (the current certificate, the
+   import source, and for `export_certificate` the private key and
+   the destination) SHALL run with the write's elevation.
 3. WHEN any dispatched command fails THE SYSTEM SHALL return
    `status=FAILED` with `exit_code`, `stdout`, `stderr`, and
    `command` populated.

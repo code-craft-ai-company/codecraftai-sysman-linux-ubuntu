@@ -821,10 +821,9 @@ def test_writes_pass_elevated_per_config():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Read verbs (and idempotency probes) never pass
-        ``elevated=True`` regardless of config.
+        Read verbs never pass ``elevated=True`` regardless of config.
     """
     runner = _MockCommandRunner()
     runner.results[
@@ -842,6 +841,42 @@ def test_reads_never_elevate():
 
     for call in runner.calls:
         testbase.assert_equal(call["elevated"], False)
+    return
+
+
+def test_write_probes_run_with_the_write_elevation():
+    """
+        The ``images --filter`` probe of pull_image and the ``inspect``
+        probe of start_container run with the write's elevation, so
+        they ask the engine socket / store the write changes; without
+        elevation configured they stay unelevated.
+    """
+    for elevated in (True, False):
+        runner = _MockCommandRunner(
+            default_result=RunResult(exit_code=0, stdout="", stderr=""),
+        )
+        _seed_image_present(
+            runner=runner, engine=_DOCKER, ref="nginx:1.25", present=False,
+        )
+        _seed_inspect_absent(runner=runner, engine=_DOCKER, target="web")
+        manager = UbuntuContainerManager(
+            runner=runner,
+            config=UbuntuContainerManagerConfig(elevated=elevated),
+        )
+
+        manager.pull_image(ref="nginx:1.25")
+        manager.start_container(container_id="web")
+
+        probe_calls = [
+            c for c in runner.calls
+            if c["args"] in (
+                list(_images_filter_argv(engine=_DOCKER, ref="nginx:1.25")),
+                list(_inspect_argv(engine=_DOCKER, target="web")),
+            )
+        ]
+        testbase.assert_equal(len(probe_calls), 2)
+        for call in probe_calls:
+            testbase.assert_equal(call["elevated"], elevated)
     return
 
 

@@ -48,7 +48,7 @@ quota enforcement on a mountpoint, so that subsequent
    SYSTEM SHALL invoke `quotacheck -ug -mF vfsv0 <mountpoint>`
    to (re)build the on-disk accounting database, then
    `quotaon -ug <mountpoint>` to begin enforcement.
-2. WHEN `quotaon -p <mountpoint>` already reports both user and
+2. WHEN `quotaon -pug <mountpoint>` already reports both user and
    group quotas as ON THE SYSTEM SHALL return
    `UbuntuQuotaActionStatus.SKIPPED` without dispatching either
    command.
@@ -78,7 +78,7 @@ operational posture can change in place.
 
 1. WHEN the coordinator disables quotas THE SYSTEM SHALL invoke
    `quotaoff -ug <mountpoint>`.
-2. WHEN `quotaon -p <mountpoint>` already reports both user and
+2. WHEN `quotaon -pug <mountpoint>` already reports both user and
    group quotas as OFF THE SYSTEM SHALL return `SKIPPED` without
    dispatching `quotaoff`.
 3. WHEN `config.dry_run=True` THE SYSTEM SHALL NOT invoke
@@ -213,16 +213,19 @@ authoritative state and so reports can summarise posture.
 #### Acceptance Criteria
 
 1. WHEN the coordinator queries the enforcement status THE
-   SYSTEM SHALL invoke `quotaon -p <mountpoint>` (without
-   elevation) and parse the output into a `UbuntuQuotaStatus`
+   SYSTEM SHALL invoke `quotaon -pug <mountpoint>` (without
+   elevation; quotaon(8) prints only the user line without `-u` /
+   `-g`) and parse the output into a `UbuntuQuotaStatus`
    carrying `enabled`, `enforcing`, `user_quotas_active`,
    `group_quotas_active`, and the detected `filesystem_type`.
-2. WHEN `quotaon -p` reports both user and group quotas as
+2. WHEN `quotaon -pug` reports both user and group quotas as
    "off" THE SYSTEM SHALL return `UbuntuQuotaStatus(enabled=
    False, enforcing=False, user_quotas_active=False,
    group_quotas_active=False, ...)`.
-3. WHEN `quotaon -p` exits with a non-zero status THE SYSTEM
-   SHALL raise `UbuntuQuotaQueryError`.
+3. THE SYSTEM SHALL decide the state from the printed `... is on` /
+   `... is off` lines, not from the exit status (`quotaon -p` exits
+   non-zero when quotas are on).  WHEN `quotaon -pug` prints no user
+   or group state line THE SYSTEM SHALL raise `UbuntuQuotaQueryError`.
 4. WHEN the filesystem type is detected (via
    `findmnt -n -o FSTYPE <mountpoint>`) THE SYSTEM SHALL
    populate `filesystem_type` on the returned status.
@@ -262,8 +265,11 @@ semantics across every write verb.
    `UbuntuQuotaActionResult(status=DRY_RUN)` with the would-
    have-been argv recorded on `command`.
 2. WHEN `config.elevated=True` THE SYSTEM SHALL dispatch every
-   write command with `elevated=True`. Reads MUST NEVER pass
+   write command with `elevated=True`. Read verbs MUST NEVER pass
    `elevated=True` to the runner, regardless of `config.elevated`.
+   The state probes a write verb runs before writing (`quotaon -pug`
+   for enable / disable, `quota -u|-g` for set_user_quota /
+   set_group_quota) SHALL run with the write's elevation.
 3. WHEN the runner returns non-zero from a write command THE
    SYSTEM SHALL return `UbuntuQuotaActionResult(status=FAILED,
    exit_code=<code>, stdout=<captured>, stderr=<captured>,

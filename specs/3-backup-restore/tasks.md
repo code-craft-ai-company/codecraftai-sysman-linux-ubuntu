@@ -120,7 +120,7 @@ to a single file and a single concern.
       `..._tar_tzf` — one per backend.
 - [ ] T38. `test_writes_elevate` — asserts `elevated=True` on every
       write-path call.
-- [ ] T39. `test_reads_never_elevate` — asserts `elevated=False` on
+- [ ] T39. `test_read_verbs_never_elevate` — asserts `elevated=False` on
       every read-path call.
 - [ ] T40. `test_failed_command_surfaces_stderr` — seeds a non-zero
       `RunResult` on a backend run; asserts `FAILED` with the captured

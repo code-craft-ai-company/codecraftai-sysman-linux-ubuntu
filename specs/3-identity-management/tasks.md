@@ -143,7 +143,7 @@ items (`[ ]`) identify remaining work tracked for follow-up batches.
 - [x] 40. `test_writes_elevate` — every write verb passes
   `elevated=True` when configured.
 
-- [x] 41. `test_reads_never_elevate` — every read verb passes
+- [x] 41. `test_read_verbs_never_elevate` — every read verb passes
   `elevated=False`.
 
 - [x] 42. `test_failed_command_surfaces_stderr` — non-zero

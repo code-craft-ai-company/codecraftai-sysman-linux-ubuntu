@@ -97,7 +97,7 @@ All tasks are unchecked — new feature.
 - [ ] 36. Add `test_get_export_status_parses_exportfs_output`.
 - [ ] 37. Add `test_set_export_options_invokes_exportfs`.
 - [ ] 38. Add `test_writes_elevate`.
-- [ ] 39. Add `test_reads_never_elevate`.
+- [ ] 39. Add `test_read_verbs_never_elevate`.
 - [ ] 40. Add `test_failed_command_surfaces_stderr`.
 - [ ] 41. Add `test_export_line_renders_clients_correctly`.
 - [ ] 42. Add `test_reload_failure_propagates`.

@@ -282,11 +282,12 @@ runner's stderr.
 | `list_containers` | `<engine> ps [-a] --format '{{json .}}'` |
 | `inspect_container` | `<engine> inspect <id>` |
 | `get_container_logs` | `<engine> logs --tail <lines> <id>` |
-| `image_present` probe | `<engine> images --filter 'reference=<ref>' --format '{{json .}}'` |
-| `inspect_raw` probe | `<engine> inspect <id>` |
+| `image_present` probe (write's elevation) | `<engine> images --filter 'reference=<ref>' --format '{{json .}}'` |
+| `inspect_raw` probe (write's elevation) | `<engine> inspect <id>` |
 
-All writes pass `elevated=True` when the config enables it.  Reads
-never elevate.
+All writes pass `elevated=True` when the config enables it.  Read verbs
+never elevate.  The two probes feed a write verb and run with its
+elevation.
 
 ### Argv Construction Order for `create_container`
 
@@ -554,8 +555,9 @@ runner invocation MUST receive `elevated=True`.
 
 ### Property 20: No Elevation for Reads
 
-*For any* read verb (and any idempotency probe), the runner MUST
-NEVER be invoked with `elevated=True`, regardless of config.
+*For any* read verb, the runner MUST NEVER be invoked with
+`elevated=True`, regardless of config.  The idempotency probes of a
+write verb run with the write's elevation.
 
 **Validates: Requirements 12.4**
 

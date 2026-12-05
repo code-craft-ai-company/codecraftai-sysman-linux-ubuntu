@@ -606,11 +606,11 @@ def test_writes_elevate():
     testbase.assert_equal(last_call["elevated"], True)
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Reads (``cat`` for grub.cfg / GRUB defaults / 40_custom and
-        ``bootctl list``) never pass ``elevated=True`` regardless of
-        config.
+        Read verbs (``cat`` for grub.cfg / GRUB defaults / 40_custom
+        and ``bootctl list``) never pass ``elevated=True`` regardless
+        of config.
     """
     runner = _MockCommandRunner()
     runner.results[("cat", _GRUB_CFG)] = _ok(stdout=_GRUB_CFG_SAMPLE)
@@ -647,4 +647,135 @@ def test_failed_command_surfaces_stderr():
     testbase.assert_equal(
         "grub-mkconfig: command not found" in (result.stderr or ""),
         True,
+    )
+
+
+# ----------------------------------------------------------------------
+# Regression: GRUB_DEFAULT quoting (MYT-111) and submenu ids (MYT-477)
+# ----------------------------------------------------------------------
+
+
+_GRUB_CFG_REAL_SHAPE = """\
+function savedefault {
+  if [ -z "${boot_once}" ]; then
+    saved_entry="${chosen}"
+    save_env saved_entry
+  fi
+}
+menuentry 'Ubuntu' --class ubuntu $menuentry_id_option 'gnulinux-simple-abc' {
+    linux /boot/vmlinuz-6.8.0-45-generic root=UUID=abc ro quiet splash
+}
+submenu 'Advanced options for Ubuntu' $menuentry_id_option 'gnulinux-advanced-abc' {
+    menuentry 'Ubuntu, with Linux 6.8.0-45-generic' --class ubuntu {
+        linux /boot/vmlinuz-6.8.0-45-generic
+    }
+    menuentry 'Ubuntu, with Linux 6.8.0-45-generic (recovery mode)' {
+        linux /boot/vmlinuz-6.8.0-45-generic single
+    }
+    menuentry 'Ubuntu, with Linux 6.8.0-41-generic' --class ubuntu {
+        linux /boot/vmlinuz-6.8.0-41-generic
+    }
+}
+menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
+    fwsetup
+}
+"""
+
+
+def test_list_entries_qualifies_every_entry_of_a_submenu():
+    """
+        Every ``menuentry`` inside a ``submenu`` gets the
+        ``Submenu>Title`` id, not only the first one, and the entry
+        after the submenu is top-level again.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _GRUB_CFG)] = _ok(stdout=_GRUB_CFG_REAL_SHAPE)
+    runner.results[("cat", _GRUB_DEFAULTS)] = _ok(stdout="GRUB_DEFAULT=0\n")
+    manager = _make_grub2_manager(runner=runner)
+
+    entries = manager.list_entries()
+
+    ids = [entry.id for entry in entries]
+    testbase.assert_equal(
+        ids,
+        [
+            "Ubuntu",
+            "Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-45-generic",
+            "Advanced options for Ubuntu>"
+            "Ubuntu, with Linux 6.8.0-45-generic (recovery mode)",
+            "Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-41-generic",
+            "UEFI Firmware Settings",
+        ],
+    )
+
+
+def test_set_default_entry_quotes_a_title_over_an_unquoted_value():
+    """
+        Stock Ubuntu ships ``GRUB_DEFAULT=0`` (unquoted).  A menu title
+        with spaces and ``>`` must be written as one quoted shell word,
+        because ``/etc/default/grub`` is sourced by ``grub-mkconfig``.
+    """
+    entry_id = (
+        "Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-45-generic"
+    )
+    runner = _MockCommandRunner()
+    runner.results[("cat", _GRUB_DEFAULTS)] = _ok(
+        stdout="GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\n",
+    )
+    manager = _make_grub2_manager(runner=runner, elevated=True)
+
+    result = manager.set_default_entry(entry_id=entry_id)
+
+    testbase.assert_equal(result.status, UbuntuBootloaderActionStatus.SUCCESS)
+    tee_calls = [
+        call for call in runner.calls
+        if call["args"] == ["tee", _GRUB_DEFAULTS]
+    ]
+    testbase.assert_equal(len(tee_calls), 1)
+    written = tee_calls[0]["stdin"]
+    testbase.assert_equal(
+        written,
+        "GRUB_DEFAULT='{}'\nGRUB_TIMEOUT=5\n".format(entry_id),
+    )
+
+
+def test_set_default_entry_keeps_a_plain_word_unquoted():
+    """
+        A plain replacement over an unquoted value stays unquoted.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _GRUB_DEFAULTS)] = _ok(stdout="GRUB_DEFAULT=0\n")
+    manager = _make_grub2_manager(runner=runner, elevated=True)
+
+    manager.set_default_entry(entry_id="saved")
+
+    tee_calls = [
+        call for call in runner.calls
+        if call["args"] == ["tee", _GRUB_DEFAULTS]
+    ]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(tee_calls[0]["stdin"], "GRUB_DEFAULT=saved\n")
+
+
+def test_set_default_entry_escapes_shell_syntax_in_double_quotes():
+    """
+        Inside a double-quoted value ``$`` and backticks are escaped so
+        the shell that sources the file keeps them literal.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _GRUB_DEFAULTS)] = _ok(
+        stdout='GRUB_DEFAULT="0"\n',
+    )
+    manager = _make_grub2_manager(runner=runner, elevated=True)
+
+    manager.set_default_entry(entry_id="Lab $HOME `id`")
+
+    tee_calls = [
+        call for call in runner.calls
+        if call["args"] == ["tee", _GRUB_DEFAULTS]
+    ]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        'GRUB_DEFAULT="Lab \\$HOME \\`id\\`"\n',
     )

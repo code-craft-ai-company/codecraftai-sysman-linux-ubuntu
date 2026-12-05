@@ -20,6 +20,7 @@ from ccai.sysman.linux.ubuntu.filesystemquotas import (
     UbuntuQuotaActionStatus,
     UbuntuQuotaFilesystemNotMountedError,
     UbuntuQuotaPrincipalKind,
+    UbuntuQuotaQueryError,
     _parse_quotaon_status,
 )
 
@@ -121,11 +122,12 @@ def _seed_quotaon_status(
     mountpoint: str,
     user_on: bool,
     group_on: bool,
-    exit_code: int = 0,
     stderr: str = "",
 ) -> None:
     """
-        Seed ``quotaon -p <mountpoint>`` output.
+        Seed ``quotaon -pug <mountpoint>`` output.  As quotaon(8)
+        does, the exit status counts the quota types that are ON, so
+        a mount with quotas on exits non-zero.
     """
     user_state = "on" if user_on else "off"
     group_state = "on" if group_on else "off"
@@ -134,10 +136,10 @@ def _seed_quotaon_status(
         "group quota on {} (/dev/sda1) is {}".format(mountpoint, group_state),
     ]
     body = "\n".join(body_lines) + "\n"
-    key = ("quotaon", "-p", mountpoint)
+    key = ("quotaon", "-pug", mountpoint)
     runner.results[key] = RunResult(
-        exit_code=exit_code,
-        stdout=body if exit_code == 0 else "",
+        exit_code=int(user_on) + int(group_on),
+        stdout=body,
         stderr=stderr,
     )
     return
@@ -250,7 +252,7 @@ def test_enable_quotas_invokes_quotacheck_and_quotaon():
     mutation_calls = [
         call for call in runner.calls
         if call["args"][0] in ("quotacheck", "quotaon")
-        and call["args"][1] != "-p"
+        and call["args"][1] != "-pug"
     ]
     testbase.assert_equal(len(mutation_calls), 2)
     testbase.assert_equal(
@@ -284,7 +286,7 @@ def test_enable_quotas_skipped_when_enabled():
     testbase.assert_equal(result.status, UbuntuQuotaActionStatus.SKIPPED)
 
     mutation_calls = [
-        call for call in runner.calls if call["args"][0] in ("quotacheck", "quotaon") and call["args"][1] != "-p"
+        call for call in runner.calls if call["args"][0] in ("quotacheck", "quotaon") and call["args"][1] != "-pug"
     ]
     testbase.assert_equal(len(mutation_calls), 0)
     return
@@ -606,7 +608,7 @@ def test_list_quotas_parses_repquota_output():
 
 def test_get_quota_status_parses_quotaon_output():
     """
-        ``get_quota_status`` must parse ``quotaon -p`` output into
+        ``get_quota_status`` must parse ``quotaon -pug`` output into
         the per-kind booleans.
     """
     runner = _MockCommandRunner()
@@ -654,7 +656,7 @@ def test_writes_elevate():
     manager.enable_quotas(mountpoint="/mnt/data")
 
     mutation_calls = [
-        call for call in runner.calls if call["args"][0] in ("quotacheck", "quotaon") and call["args"][1] != "-p"
+        call for call in runner.calls if call["args"][0] in ("quotacheck", "quotaon") and call["args"][1] != "-pug"
     ]
     testbase.assert_equal(len(mutation_calls), 2)
     for call in mutation_calls:
@@ -662,7 +664,7 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Read verbs must dispatch with ``elevated=False`` regardless
         of ``config.elevated``.
@@ -696,6 +698,96 @@ def test_reads_never_elevate():
 
     for call in runner.calls:
         testbase.assert_equal(call["elevated"], False)
+    return
+
+
+def test_write_probes_run_with_the_write_elevation():
+    """
+        The ``quotaon -pug`` probe of enable_quotas and the ``quota -u``
+        probe of set_user_quota feed the write, so they run with the
+        write's elevation (another user's quota is visible to root
+        only); without elevation configured they stay unelevated.
+    """
+    for elevated in (True, False):
+        runner = _MockCommandRunner()
+        _seed_findmnt_mounted(runner, mountpoint="/mnt/data")
+        _seed_quotaon_status(
+            runner, mountpoint="/mnt/data", user_on=False, group_on=False,
+        )
+        _seed_quota_user(
+            runner,
+            user="alice",
+            mountpoint="/mnt/data",
+            used_kb=1, soft_kb=2, hard_kb=3,
+        )
+        config = UbuntuFilesystemQuotasManagerConfig(elevated=elevated)
+        manager = UbuntuFilesystemQuotasManager(runner=runner, config=config)
+
+        manager.enable_quotas(mountpoint="/mnt/data")
+        manager.set_user_quota(
+            mountpoint="/mnt/data", user="alice",
+            soft_bytes=4096 * 1024, hard_bytes=8192 * 1024,
+        )
+
+        probe_calls = [
+            c for c in runner.calls
+            if c["args"] in (
+                ["quotaon", "-pug", "/mnt/data"],
+                ["quota", "-u", "alice"],
+            )
+        ]
+        testbase.assert_equal(len(probe_calls), 2)
+        for call in probe_calls:
+            testbase.assert_equal(call["elevated"], elevated)
+    return
+
+
+def test_quota_status_is_read_from_the_printed_lines():
+    """
+        ``quotaon -p`` exits non-zero exactly when quotas are on, so
+        the state comes from the printed lines: disable_quotas on a
+        mount with quotas on dispatches ``quotaoff`` instead of
+        raising, and both kinds are asked for with ``-pug``.
+    """
+    runner = _MockCommandRunner()
+    _seed_findmnt_mounted(runner, mountpoint="/mnt/data")
+    _seed_quotaon_status(
+        runner, mountpoint="/mnt/data", user_on=True, group_on=True,
+    )
+    testbase.assert_equal(
+        runner.results[("quotaon", "-pug", "/mnt/data")].exit_code, 2,
+    )
+    manager = UbuntuFilesystemQuotasManager(runner=runner)
+
+    status = manager.get_quota_status(mountpoint="/mnt/data")
+    result = manager.disable_quotas(mountpoint="/mnt/data")
+
+    testbase.assert_equal(status.user_quotas_active, True)
+    testbase.assert_equal(status.group_quotas_active, True)
+    testbase.assert_equal(result.status, UbuntuQuotaActionStatus.SUCCESS)
+    return
+
+
+def test_quota_status_raises_when_nothing_is_printed():
+    """
+        Without any user / group state line the status cannot be
+        decided and ``UbuntuQuotaQueryError`` is raised.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("quotaon", "-pug", "/mnt/data")] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="quotaon: Mountpoint (or device) /mnt/data not found.",
+    )
+    manager = UbuntuFilesystemQuotasManager(runner=runner)
+
+    raised = None
+    try:
+        manager.get_quota_status(mountpoint="/mnt/data")
+    except UbuntuQuotaQueryError as exc:
+        raised = exc
+
+    testbase.assert_equal(raised is not None, True)
     return
 
 

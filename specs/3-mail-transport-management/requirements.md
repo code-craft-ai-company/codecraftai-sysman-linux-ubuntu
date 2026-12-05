@@ -245,9 +245,11 @@ standard Ubuntu hosts where the process does not run as root.
    every write verb (`set_mta_config`, `add_alias`, `remove_alias`,
    `test_mail_delivery`, `flush_queue`) and any chained
    ``newaliases`` / ``systemctl reload`` dispatches.
-2. WHEN performing reads (`get_mta_config`, `list_aliases`,
+2. WHEN performing read verbs (`get_mta_config`, `list_aliases`,
    `get_queue_status`) THE SYSTEM SHALL pass `elevated=False`
-   regardless of the config.
+   regardless of the config (read verbs never elevate).  The `cat` of
+   the aliases file a write verb rewrites from SHALL run with the
+   write's elevation.
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on
    every path.
 

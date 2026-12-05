@@ -686,7 +686,7 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Read verbs never pass ``elevated=True`` to the runner.
     """

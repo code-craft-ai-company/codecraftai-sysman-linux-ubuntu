@@ -211,8 +211,10 @@ not run as root.
 1. WHEN the system is configured with `elevated=True` THE SYSTEM SHALL pass
    `elevated=True` to the command runner for `sysctl -w`, `sysctl --system`,
    and to the file operator for every drop-in file write or delete.
-2. WHEN performing read-only operations (`get_parameter`, `list_parameters`)
-   THE SYSTEM SHALL NOT pass `elevated=True`, regardless of config.
+2. WHEN performing read verbs (`get_parameter`, `list_parameters`)
+   THE SYSTEM SHALL NOT pass `elevated=True`, regardless of config (read verbs never
+   elevate).  The `cat` of the drop-in file a write verb rewrites from SHALL run with the
+   write's elevation.
 3. WHEN the system is running as root THE SYSTEM SHALL NOT pass
    `elevated=True`.
 4. WHEN the elevation configuration is not set THE SYSTEM SHALL default to

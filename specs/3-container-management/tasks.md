@@ -130,7 +130,7 @@ items (`[ ]`) identify remaining work.
 - [x] 46. `test_exec_in_container_invokes_exec`
 - [x] 47. `test_engine_selection_dispatches_to_podman_when_configured`
 - [x] 48. `test_writes_pass_elevated_per_config`
-- [x] 49. `test_reads_never_elevate`
+- [x] 49. `test_read_verbs_never_elevate`
 - [x] 50. `test_failed_command_surfaces_stderr`
 - [x] 51. Module-level parser helpers
   (`_parse_image_lines`, `_parse_container_ps_lines`,

@@ -25,7 +25,6 @@ from ccai.sysman.linux.ubuntu.authenticationmanagement import (
     UbuntuAuthenticationManagerConfig,
     UbuntuAuthenticationQueryError,
     UbuntuAuthenticationSubsystemNotFoundError,
-    _parse_pam_auth_update_list,
     _parse_pam_stack,
     _render_pam_stack,
 )
@@ -110,11 +109,20 @@ _SAMPLE_PAM_LOGIN = (
 )
 
 
-_SAMPLE_PAM_AUTH_UPDATE_LIST = (
-    "PAM configurations available:\n"
-    "unix     Unix authentication            [Enabled]\n"
-    "krb5     Kerberos authentication        [Disabled]\n"
-    "sss      SSS authentication             [Enabled]\n"
+# The common-* files pam-auth-update generated with the unix and sss
+# profiles enabled and krb5 disabled.
+_SAMPLE_COMMON_AUTH = (
+    "# here are the per-package modules (the \"Primary\" block)\n"
+    "auth\t[success=2 default=ignore]\tpam_unix.so nullok try_first_pass\n"
+    "auth\t[success=1 default=ignore]\tpam_sss.so use_first_pass\n"
+    "auth\trequisite\t\t\tpam_deny.so\n"
+    "auth\trequired\t\t\tpam_permit.so\n"
+)
+
+_SAMPLE_COMMON_ACCOUNT = (
+    "account\t[success=1 new_authtok_reqd=done default=ignore]\tpam_unix.so\n"
+    "account\trequisite\t\t\tpam_deny.so\n"
+    "account\trequired\t\t\tpam_permit.so\n"
 )
 
 
@@ -155,8 +163,7 @@ _SAMPLE_SSS_PROFILE = (
 def _build_default_runner() -> _MockCommandRunner:
     """
         Build a runner pre-seeded with the canonical ``cat`` /
-        ``ls`` / ``pam-auth-update`` outputs used across multiple
-        tests.
+        ``ls`` outputs used across multiple tests.
 
         :returns: The mock runner.
     """
@@ -167,8 +174,11 @@ def _build_default_runner() -> _MockCommandRunner:
     runner.results[("cat", "/etc/pam.d/sudo")] = _ok(
         stdout="auth required pam_unix.so\n",
     )
-    runner.results[("pam-auth-update", "--list")] = _ok(
-        stdout=_SAMPLE_PAM_AUTH_UPDATE_LIST,
+    runner.results[("cat", "/etc/pam.d/common-auth")] = _ok(
+        stdout=_SAMPLE_COMMON_AUTH,
+    )
+    runner.results[("cat", "/etc/pam.d/common-account")] = _ok(
+        stdout=_SAMPLE_COMMON_ACCOUNT,
     )
     runner.results[("ls", "-1", "/usr/share/pam-configs")] = _ok(
         stdout=_SAMPLE_PAM_CONFIGS_LS,
@@ -353,10 +363,12 @@ def test_set_auth_config_dry_run():
     return
 
 
-def test_list_auth_methods_parses_pam_auth_update_output():
+def test_list_auth_methods_reads_enabled_profiles_from_common_files():
     """
-        ``list_auth_methods`` parses ``pam-auth-update --list`` and
-        merges the result with the registered profile files.
+        ``list_auth_methods`` enumerates the registered profile files
+        and reports a profile enabled when its modules appear in the
+        ``/etc/pam.d/common-*`` files; ``pam-auth-update`` (which has
+        no listing option) is never run.
     """
     runner = _build_default_runner()
     manager = _build_manager(runner=runner)
@@ -376,20 +388,29 @@ def test_list_auth_methods_parses_pam_auth_update_output():
     krb5_matches = [info for info in methods if info.name == "krb5"]
     krb5_info = krb5_matches[0]
     testbase.assert_false(krb5_info.enabled)
+
+    sss_matches = [info for info in methods if info.name == "sss"]
+    testbase.assert_true(sss_matches[0].enabled)
+
+    pam_auth_update_calls = [
+        call for call in runner.calls if call["args"][0] == "pam-auth-update"
+    ]
+    testbase.assert_equal(pam_auth_update_calls, [])
     return
 
 
-def test_list_auth_methods_falls_back_to_pam_configs_when_list_fails():
+def test_list_auth_methods_reports_disabled_when_common_files_unreadable():
     """
-        When ``pam-auth-update --list`` fails the manager falls back
-        to enumerating ``/usr/share/pam-configs`` and marks every
-        profile ``enabled=False``.
+        When the ``common-*`` files cannot be read the manager still
+        enumerates ``/usr/share/pam-configs`` and marks every profile
+        ``enabled=False``.
     """
     runner = _build_default_runner()
-    runner.results[("pam-auth-update", "--list")] = _fail(
-        stderr="pam-auth-update: not available",
-        exit_code=1,
-    )
+    for basename in ("common-auth", "common-account"):
+        runner.results[("cat", "/etc/pam.d/{}".format(basename))] = _fail(
+            stderr="cat: /etc/pam.d/{}: Permission denied".format(basename),
+            exit_code=1,
+        )
     manager = _build_manager(runner=runner)
 
     methods = manager.list_auth_methods()
@@ -569,9 +590,9 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        ``get_auth_config``, ``list_auth_methods``, and
+        The read verbs ``get_auth_config``, ``list_auth_methods``, and
         ``validate_auth_config`` invoke the runner with
         ``elevated=False``.
     """
@@ -583,11 +604,7 @@ def test_reads_never_elevate():
     manager.validate_auth_config(subsystem=UBUNTU_AUTH_LOGIN)
 
     for call in runner.calls:
-        args = call["args"]
-        if args[0] in ("cat", "ls"):
-            testbase.assert_false(call["elevated"])
-        if args[:2] == ["pam-auth-update", "--list"]:
-            testbase.assert_false(call["elevated"])
+        testbase.assert_false(call["elevated"])
     return
 
 
@@ -686,24 +703,90 @@ def test_render_round_trip_is_stable():
     return
 
 
-def test_pam_auth_update_list_parser_handles_old_format():
+def test_profile_with_a_module_missing_from_common_files_is_disabled():
     """
-        ``_parse_pam_auth_update_list`` is tolerant of both the
-        modern bracketed-state output and an older trailing-token
-        schema.
+        A profile counts as enabled only when every module of every
+        body it defines is present: mkhomedir's ``pam_mkhomedir.so``
+        is not in ``common-session``, so it is disabled, and
+        disable_method returns SKIPPED for it.
     """
-    old_text = (
-        "unix    Unix authentication                Enabled\n"
-        "krb5    Kerberos authentication            Disabled\n"
+    runner = _build_default_runner()
+    runner.results[("ls", "-1", "/usr/share/pam-configs")] = _ok(
+        stdout="mkhomedir\n",
     )
-    result = _parse_pam_auth_update_list(text=old_text)
+    runner.results[("cat", "/usr/share/pam-configs/mkhomedir")] = _ok(
+        stdout=(
+            "Name: Create home directory on login\n"
+            "Default: no\n"
+            "Session-Type: Additional\n"
+            "Session-Interactive-Only: yes\n"
+            "Session:\n"
+            "        optional                        pam_mkhomedir.so\n"
+        ),
+    )
+    runner.results[("cat", "/etc/pam.d/common-session")] = _ok(
+        stdout="session\trequired\tpam_unix.so\n",
+    )
+    manager = _build_manager(runner=runner)
 
-    testbase.assert_true("unix" in result)
-    testbase.assert_true("krb5" in result)
-    unix_enabled, _ = result["unix"]
-    krb5_enabled, _ = result["krb5"]
-    testbase.assert_true(unix_enabled)
-    testbase.assert_false(krb5_enabled)
+    methods = manager.list_auth_methods()
+    result = manager.disable_method(name="mkhomedir")
+
+    testbase.assert_equal([info.name for info in methods], ["mkhomedir"])
+    testbase.assert_false(methods[0].enabled)
+    testbase.assert_equal(result.status, UbuntuAuthActionStatus.SKIPPED)
+    return
+
+
+def test_disable_method_dispatches_when_common_files_unreadable():
+    """
+        An unreadable ``common-*`` file leaves the profile state
+        unknown; disable_method does not report it as already
+        disabled but dispatches ``pam-auth-update --disable``.
+    """
+    runner = _build_default_runner()
+    runner.results[("cat", "/etc/pam.d/common-auth")] = _fail(
+        stderr="cat: /etc/pam.d/common-auth: Permission denied",
+        exit_code=1,
+    )
+    manager = _build_manager(runner=runner)
+
+    result = manager.disable_method(name="sss")
+
+    testbase.assert_equal(result.status, UbuntuAuthActionStatus.SUCCESS)
+    disable_calls = [
+        call for call in runner.calls
+        if call["args"] == ["pam-auth-update", "--disable", "sss"]
+    ]
+    testbase.assert_equal(len(disable_calls), 1)
+    return
+
+
+def test_method_probe_runs_with_the_write_elevation():
+    """
+        The profile / ``common-*`` reads of the enable_method /
+        disable_method probe feed the write and run with its
+        elevation; without elevation configured they stay unelevated.
+    """
+    for elevated in (True, False):
+        runner = _build_default_runner()
+        manager = _build_manager(runner=runner, elevated=elevated)
+
+        manager.enable_method(name="krb5")
+        manager.disable_method(name="unix")
+
+        probe_calls = [
+            call for call in runner.calls
+            if call["args"][0] in ("cat", "ls")
+        ]
+        testbase.assert_true(len(probe_calls) > 0)
+        common_reads = [
+            call for call in probe_calls
+            if call["args"] == ["cat", "/etc/pam.d/common-auth"]
+        ]
+        testbase.assert_equal(len(common_reads), 2)
+        for call in probe_calls:
+            testbase.assert_equal(call["elevated"], elevated)
     return
 
 

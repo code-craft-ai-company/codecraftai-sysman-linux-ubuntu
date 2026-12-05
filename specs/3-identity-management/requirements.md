@@ -45,10 +45,14 @@ declared identity directory.
 1. WHEN the coordinator provides a `UbuntuRealmJoinSpec` with `realm`,
    `admin_user`, and `admin_password` THE SYSTEM SHALL build a
    `realm join --user=<admin_user> <realm>` argv (extended with
-   `--computer-name=<spec.computer_name>`,
-   `--computer-ou=<spec.ou_path>`, and `--server=<spec.domain_controller>`
-   when those fields are set) and dispatch it through the runner with
-   `elevated=True` when configured.
+   `--computer-name=<spec.computer_name>` and
+   `--computer-ou=<spec.ou_path>` when those fields are set; when
+   `spec.domain_controller` is set the domain controller host replaces
+   `<realm>` as the positional argument, because `realm join` has no
+   `--server` option and realmd discovers the domain from a DC name)
+   and dispatch it through the runner with `elevated=True` when
+   configured.  `spec.realm` stays the realm used for the
+   joined-state check.
 2. THE SYSTEM SHALL deliver `spec.admin_password` through the runner's
    `stdin` channel.  THE SYSTEM SHALL NOT place the password on argv.
 3. WHEN `realm list` already shows the host joined to `spec.realm`

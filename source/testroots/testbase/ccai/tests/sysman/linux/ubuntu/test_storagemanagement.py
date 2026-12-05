@@ -753,7 +753,7 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         list_disks / list_volumes / get_volume_info / get_disk_info
         never pass ``elevated=True`` even when the config requests

@@ -692,10 +692,11 @@ def test_writes_pass_elevated_true():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        list_sshd_settings, get_sshd_setting, list_match_blocks, and
-        list_authorized_keys never pass ``elevated=True``.
+        The read verbs list_sshd_settings, get_sshd_setting,
+        list_match_blocks, and list_authorized_keys never pass
+        ``elevated=True``.
     """
     runner = _MockCommandRunner()
     runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(
@@ -717,6 +718,39 @@ def test_reads_never_elevate():
 
     for call in runner.calls:
         testbase.assert_equal(call["elevated"], False)
+    return
+
+
+def test_read_before_write_runs_with_the_write_elevation():
+    """
+        The ``cat`` that feeds a rewrite (sshd_config for
+        set_sshd_setting, the user's authorized_keys, which a non-root
+        operator cannot read, for add_authorized_key) runs with the
+        write's elevation; without elevation configured it stays
+        unelevated.
+    """
+    line, _ = _build_test_key(label="alice@laptop")
+    for elevated in (True, False):
+        runner = _MockCommandRunner(default_result=_ok())
+        runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(stdout="Port 22\n")
+        runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _ok(stdout="")
+        manager = UbuntuSshServerConfigurationManager(
+            runner=runner,
+            config=UbuntuSshServerConfigurationManagerConfig(
+                elevated=elevated,
+            ),
+        )
+
+        manager.set_sshd_setting(keyword="PermitRootLogin", value="no")
+        manager.add_authorized_key(user="alice", key=line)
+
+        read_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+        testbase.assert_equal(
+            [c["args"][1] for c in read_calls],
+            [_SSHD_CONFIG_PATH, _AUTHORIZED_KEYS_PATH],
+        )
+        for call in read_calls:
+            testbase.assert_equal(call["elevated"], elevated)
     return
 
 
@@ -776,4 +810,319 @@ def test_parser_handles_match_block_followed_by_eof():
     )
     testbase.assert_equal(blocks[0].criteria, "User git")
     testbase.assert_equal(blocks[0].settings["AllowTcpForwarding"], "yes")
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: line-wise sshd_config edits (MYT-115)
+# ----------------------------------------------------------------------
+
+
+_SSHD_CONFIG_WITH_REPEATS = (
+    "# Managed by the platform team\n"
+    "Include /etc/ssh/sshd_config.d/*.conf\n"
+    "\n"
+    "Port 22\n"
+    "Port 2222\n"
+    "HostKey /etc/ssh/ssh_host_rsa_key\n"
+    "HostKey /etc/ssh/ssh_host_ed25519_key\n"
+    "# forwarding is off on purpose\n"
+    "X11Forwarding yes\n"
+    "AcceptEnv LANG LC_*\n"
+    "AcceptEnv GIT_*\n"
+    "\n"
+    "# git users\n"
+    "Match User git\n"
+    "    PasswordAuthentication no\n"
+    "    X11Forwarding yes\n"
+)
+
+
+def test_set_sshd_setting_keeps_repeated_directives_and_comments():
+    """
+        Setting one keyword rewrites that keyword's line only: repeated
+        ``Port`` / ``HostKey`` / ``AcceptEnv`` lines, comments and the
+        Match block (including its own ``X11Forwarding``) are untouched.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(
+        stdout=_SSHD_CONFIG_WITH_REPEATS,
+    )
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.set_sshd_setting(keyword="X11Forwarding", value="no")
+
+    testbase.assert_equal(result.status, UbuntuSshActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        _SSHD_CONFIG_WITH_REPEATS.replace(
+            "# forwarding is off on purpose\nX11Forwarding yes\n",
+            "# forwarding is off on purpose\nX11Forwarding no\n",
+        ),
+    )
+    return
+
+
+def test_set_sshd_setting_inserts_new_keyword_before_match_block():
+    """
+        A keyword that is absent is added to the top-level section,
+        ahead of the first ``Match`` block, not inside it.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(
+        stdout=_SSHD_CONFIG_WITH_REPEATS,
+    )
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    manager.set_sshd_setting(keyword="PermitRootLogin", value="no")
+
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(len(tee_calls), 1)
+    rendered = tee_calls[0]["stdin"]
+    testbase.assert_equal(
+        rendered,
+        _SSHD_CONFIG_WITH_REPEATS.replace(
+            "AcceptEnv GIT_*\n",
+            "AcceptEnv GIT_*\nPermitRootLogin no\n",
+        ),
+    )
+    testbase.assert_equal(
+        rendered.index("PermitRootLogin no") < rendered.index("Match User"),
+        True,
+    )
+    return
+
+
+def test_set_sshd_setting_skipped_keeps_file_with_comments():
+    """
+        A file with comments and repeats whose keyword already has the
+        requested value is SKIPPED (it is not re-rendered).
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(
+        stdout=_SSHD_CONFIG_WITH_REPEATS,
+    )
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.set_sshd_setting(keyword="x11forwarding", value="yes")
+
+    testbase.assert_equal(result.status, UbuntuSshActionStatus.SKIPPED)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_remove_sshd_setting_removes_only_top_level_occurrences():
+    """
+        remove_sshd_setting drops every top-level line of the keyword
+        and leaves the same keyword inside a Match block alone.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(
+        stdout=_SSHD_CONFIG_WITH_REPEATS,
+    )
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    manager.remove_sshd_setting(keyword="Port")
+
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        _SSHD_CONFIG_WITH_REPEATS.replace("Port 22\nPort 2222\n", ""),
+    )
+    return
+
+
+def test_match_block_edits_keep_the_rest_of_the_file():
+    """
+        add_match_block replaces the directives of an existing block in
+        place and remove_match_block deletes only that block.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(
+        stdout=_SSHD_CONFIG_WITH_REPEATS,
+    )
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+
+    manager.add_match_block(
+        criteria="User  git", settings={"AllowTcpForwarding": "no"},
+    )
+    manager.remove_match_block(criteria="User git")
+
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(len(tee_calls), 2)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        _SSHD_CONFIG_WITH_REPEATS.replace(
+            "    PasswordAuthentication no\n    X11Forwarding yes\n",
+            "    AllowTcpForwarding no\n",
+        ),
+    )
+    testbase.assert_equal(
+        tee_calls[1]["stdin"],
+        _SSHD_CONFIG_WITH_REPEATS.replace(
+            "Match User git\n"
+            "    PasswordAuthentication no\n"
+            "    X11Forwarding yes\n",
+            "",
+        ),
+    )
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: a failed read is not an empty file (MYT-188)
+# ----------------------------------------------------------------------
+
+
+def test_add_authorized_key_fails_when_file_cannot_be_read():
+    """
+        ``cat`` failing with "Permission denied" must not make
+        add_authorized_key replace the file with the single new key.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _fail(
+        stderr="cat: {}: Permission denied".format(_AUTHORIZED_KEYS_PATH),
+    )
+    line, _ = _build_test_key(label="alice@laptop")
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.add_authorized_key(user="alice", key=line)
+
+    testbase.assert_equal(result.status, UbuntuSshActionStatus.FAILED)
+    testbase.assert_equal(result.user, "alice")
+    testbase.assert_equal("Permission denied" in result.stderr, True)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_remove_authorized_key_fails_when_file_cannot_be_read():
+    """
+        A failed read is FAILED, not SKIPPED: the key to revoke may
+        still be in the file.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _fail(
+        stderr="cat: {}: Permission denied".format(_AUTHORIZED_KEYS_PATH),
+    )
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.remove_authorized_key(
+        user="alice", fingerprint="SHA256:anything",
+    )
+
+    testbase.assert_equal(result.status, UbuntuSshActionStatus.FAILED)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_remove_authorized_key_skipped_when_file_is_missing():
+    """
+        "No such file" keeps the documented SKIPPED outcome.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _fail(
+        stderr="cat: {}: No such file or directory".format(
+            _AUTHORIZED_KEYS_PATH,
+        ),
+    )
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.remove_authorized_key(
+        user="alice", fingerprint="SHA256:anything",
+    )
+
+    testbase.assert_equal(result.status, UbuntuSshActionStatus.SKIPPED)
+    return
+
+
+def test_set_sshd_setting_fails_when_config_cannot_be_read():
+    """
+        set_sshd_setting does not write a one-line sshd_config over a
+        file it could not read.
+    """
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _fail(
+        stderr="cat: /etc/ssh/sshd_config: Input/output error",
+    )
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.set_sshd_setting(keyword="Port", value="22")
+
+    testbase.assert_equal(result.status, UbuntuSshActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["cat", _SSHD_CONFIG_PATH])
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_add_authorized_key_uses_the_home_directory_from_getent():
+    """
+        The account's real home is used (root does not live under
+        /home), a new file gets ``~/.ssh`` created 0700 for the user
+        and is handed to the user afterwards.
+    """
+    root_keys = "/root/.ssh/authorized_keys"
+    runner = _MockCommandRunner(default_result=_ok())
+    runner.results[("getent", "passwd", "root")] = _ok(
+        stdout="root:x:0:0:root:/root:/bin/bash\n",
+    )
+    runner.results[("cat", root_keys)] = _fail(
+        stderr="cat: {}: No such file or directory".format(root_keys),
+    )
+    line, _ = _build_test_key(label="ops@bastion")
+
+    manager = UbuntuSshServerConfigurationManager(
+        runner=runner,
+        config=UbuntuSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.add_authorized_key(user="root", key=line)
+
+    testbase.assert_equal(result.status, UbuntuSshActionStatus.SUCCESS)
+    testbase.assert_equal(result.path, root_keys)
+    write_calls = [
+        c["args"] for c in runner.calls
+        if c["args"][0] in ("install", "tee", "chown")
+    ]
+    testbase.assert_equal(
+        write_calls,
+        [
+            ["install", "-d", "-m", "0700", "-o", "0", "-g", "0",
+             "/root/.ssh"],
+            ["tee", root_keys],
+            ["chown", "0:0", root_keys],
+        ],
+    )
     return

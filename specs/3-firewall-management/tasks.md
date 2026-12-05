@@ -90,7 +90,7 @@ items (`[ ]`) identify remaining work.
 - [x] 39. `test_invalid_zone_on_write_returns_failed`
 - [x] 40. `test_dry_run_short_circuits_for_every_write_verb`
 - [x] 41. `test_writes_pass_elevated_when_configured`
-- [x] 42. `test_reads_never_elevate`
+- [x] 42. `test_read_verbs_never_elevate`, `test_write_probe_runs_with_the_write_elevation`
 - [x] 43. `test_failed_write_returns_failed_with_stderr`
 
 ## Tests — Gaps

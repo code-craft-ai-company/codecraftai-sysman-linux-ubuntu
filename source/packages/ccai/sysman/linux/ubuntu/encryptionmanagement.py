@@ -49,12 +49,14 @@
           proposition of the verb.
 
     Elevation policy:
-        Every write verb honours ``config.elevated``.  Reads
-        (``get_encryption_status``, ``list_encrypted_volumes``, the
-        idempotency probes) never elevate.  ``cryptsetup luksDump`` and
-        ``cryptsetup status`` succeed without elevation on most Ubuntu
-        installations; the rare case where elevation is required falls
-        out of band and surfaces as a FAILED read.
+        Every write verb honours ``config.elevated``.  Read verbs
+        (``get_encryption_status``, ``list_encrypted_volumes``) never
+        elevate; when the device cannot be opened unprivileged that
+        surfaces as a FAILED read.  The probes a write verb runs before
+        writing (the ``cryptsetup isLuks`` guard of
+        ``enable_encryption`` / ``disable_encryption`` and the
+        ``cryptsetup status`` check of ``unlock_volume``) run with the
+        write's elevation, because the device node is root-only.
 
     Passphrase / recovery-key handling:
         Plaintext passphrases NEVER appear on argv.  Every passphrase
@@ -105,6 +107,7 @@ _LSBLK = "lsblk"
 # tests and downstream coordinators can match against it without
 # duplicating the literal.
 _DESTRUCTIVE_GUARD_DETAIL = "destructive_operation_requires_explicit_confirm"
+_LUKS_PROBE_FAILED_DETAIL = "luks_probe_failed"
 
 
 # Default cipher used by ``enable_encryption`` when the spec does not
@@ -367,7 +370,9 @@ class UbuntuEncryptionManager(BaseFeatureManager):
         mapping_name = self._resolve_mapping_name(volume=volume)
 
         header = self._luks_dump(device=device_path)
-        active = self._cryptsetup_status(name=mapping_name)
+        active = self._cryptsetup_status(
+            name=mapping_name, elevated=False,
+        )
 
         if header is None:
             is_encrypted = False
@@ -557,7 +562,17 @@ class UbuntuEncryptionManager(BaseFeatureManager):
             )
             return failed
 
-        already_luks = self._is_luks(device=device_path)
+        already_luks, probe_result = self._probe_luks(device=device_path)
+        if already_luks is None:
+            # The probe is the safety rail of this verb.  When it
+            # could not be evaluated the device may well hold a LUKS
+            # header, so nothing is formatted.
+            failed = self._build_luks_probe_failure(
+                probe_result=probe_result,
+                volume=mapping_name,
+                device=device_path,
+            )
+            return failed
         if already_luks:
             skipped = self._build_result(
                 status=UbuntuEncryptionActionStatus.SKIPPED,
@@ -632,7 +647,14 @@ class UbuntuEncryptionManager(BaseFeatureManager):
             )
             return dry
 
-        already_luks = self._is_luks(device=device_path)
+        already_luks, probe_result = self._probe_luks(device=device_path)
+        if already_luks is None:
+            failed = self._build_luks_probe_failure(
+                probe_result=probe_result,
+                volume=mapping_name,
+                device=device_path,
+            )
+            return failed
         if not already_luks:
             skipped = self._build_result(
                 status=UbuntuEncryptionActionStatus.SKIPPED,
@@ -814,7 +836,9 @@ class UbuntuEncryptionManager(BaseFeatureManager):
             )
             return dry
 
-        active = self._cryptsetup_status(name=mapping_name)
+        active = self._cryptsetup_status(
+            name=mapping_name, elevated=self._config.elevated,
+        )
         if active is not None and bool(active.get("active", False)):
             skipped = self._build_result(
                 status=UbuntuEncryptionActionStatus.SKIPPED,
@@ -885,16 +909,63 @@ class UbuntuEncryptionManager(BaseFeatureManager):
         rtnval = volume
         return rtnval
 
-    def _is_luks(self, *, device: str) -> bool:
+    def _probe_luks(self, *, device: str) -> tuple:
         """
             Probe whether ``device`` carries a LUKS header.
 
-            Calls ``cryptsetup isLuks <device>``; ``cryptsetup``
-            returns 0 when the device is LUKS and non-zero otherwise.
+            Calls ``cryptsetup isLuks <device>``.  ``cryptsetup``
+            returns 0 when the device is LUKS and non-zero both when
+            it is not and when the device could not be opened at all
+            (missing device, no permission), so a non-zero exit is
+            only read as "not LUKS" when nothing says otherwise; see
+            :func:`_classify_isluks`.
+
+            The probe guards a write, so it runs with the write's
+            elevation (``config.elevated``).
+
+            :param device: The block device path.
+
+            :returns: ``(is_luks, run_result)``.  ``is_luks`` is True
+                      or False when the probe gave an answer and
+                      ``None`` when it could not be evaluated.
         """
         command = [_CRYPTSETUP, "isLuks", device]
-        run_result = self._runner.run(list(command), elevated=False)
-        rtnval = run_result.exit_code == 0
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        is_luks = _classify_isluks(run_result=run_result)
+        rtnval = (is_luks, run_result)
+        return rtnval
+
+    def _build_luks_probe_failure(
+        self,
+        *,
+        probe_result,
+        volume: Optional[str],
+        device: str,
+    ) -> UbuntuEncryptionActionResult:
+        """
+            Build the ``FAILED`` result of a verb whose
+            ``cryptsetup isLuks`` probe could not be evaluated.
+            Nothing is written to the device.
+
+            :param probe_result: The probe's ``RunResult``.
+            :param volume: The mapping name to echo onto the result.
+            :param device: The device that was probed.
+
+            :returns: The :class:`UbuntuEncryptionActionResult`.
+        """
+        rtnval = UbuntuEncryptionActionResult(
+            status=UbuntuEncryptionActionStatus.FAILED,
+            detail=_LUKS_PROBE_FAILED_DETAIL,
+            exit_code=probe_result.exit_code,
+            stdout=probe_result.stdout,
+            stderr=probe_result.stderr,
+            command=[_CRYPTSETUP, "isLuks", device],
+            volume=volume,
+            device=device,
+            requires_reboot=False,
+        )
         return rtnval
 
     def _luks_dump(self, *, device: str) -> Optional[dict]:
@@ -913,16 +984,25 @@ class UbuntuEncryptionManager(BaseFeatureManager):
         rtnval = _parse_luks_dump(output=run_result.stdout)
         return rtnval
 
-    def _cryptsetup_status(self, *, name: str) -> Optional[dict]:
+    def _cryptsetup_status(
+        self,
+        *,
+        name: str,
+        elevated: bool,
+    ) -> Optional[dict]:
         """
             Run ``cryptsetup status <name>`` and parse the response.
+
+            :param name: The mapping name.
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation when the probe feeds a write.
 
             :returns: A dict with ``active``, ``cipher``, and
                       ``device`` keys when the mapping is active,
                       else ``None``.
         """
         command = [_CRYPTSETUP, "status", name]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval: Optional[dict] = None
             return rtnval
@@ -988,6 +1068,43 @@ class UbuntuEncryptionManager(BaseFeatureManager):
 # ----------------------------------------------------------------------
 # Module-level parsers
 # ----------------------------------------------------------------------
+
+
+def _classify_isluks(*, run_result) -> Optional[bool]:
+    """
+        Read the outcome of ``cryptsetup isLuks <device>``.
+
+        Exit 0 means the device is LUKS.  A non-zero exit means "not
+        LUKS" only when ``cryptsetup`` printed no diagnostic or the
+        diagnostic says exactly that; ``Device ... does not exist or
+        access denied`` and any other message, a timed-out command or
+        a missing exit code leave the question open.
+
+        :param run_result: The probe's ``RunResult``.
+
+        :returns: True (LUKS), False (not LUKS) or ``None`` (unknown).
+    """
+    if getattr(run_result, "timed_out", False):
+        rtnval: Optional[bool] = None
+        return rtnval
+    if run_result.exit_code is None:
+        rtnval = None
+        return rtnval
+    if run_result.exit_code == 0:
+        rtnval = True
+        return rtnval
+
+    stderr_text = (run_result.stderr or "").strip().lower()
+    if len(stderr_text) == 0:
+        rtnval = False
+        return rtnval
+    if "luks" in stderr_text and "not a" in stderr_text:
+        if "denied" not in stderr_text:
+            rtnval = False
+            return rtnval
+
+    rtnval = None
+    return rtnval
 
 
 def _parse_luks_dump(*, output: str) -> dict:

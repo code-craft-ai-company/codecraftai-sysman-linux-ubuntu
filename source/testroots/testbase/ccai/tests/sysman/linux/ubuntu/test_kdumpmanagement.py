@@ -485,7 +485,7 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Read verbs always pass ``elevated=False`` regardless of config.
     """
@@ -499,6 +499,40 @@ def test_reads_never_elevate():
 
     for call in runner.calls:
         testbase.assert_false(call["elevated"])
+    return
+
+
+def test_defaults_read_of_a_write_runs_with_the_write_elevation():
+    """
+        enable_kdump rewrites the defaults file from the content it
+        read, so the read runs with the write's elevation; the
+        ``systemctl is-active`` / ``is-enabled`` probes need no
+        privilege and stay unelevated.
+    """
+    for elevated in (True, False):
+        runner = _MockCommandRunner()
+        _seed_defaults(runner=runner, body="USE_KDUMP=0\n")
+        _seed_service_state(
+            runner=runner, active="inactive", enabled="disabled",
+        )
+        manager = _make_manager(runner=runner, elevated=elevated)
+
+        manager.enable_kdump()
+
+        reads = [
+            c for c in runner.calls if c["args"] == ["cat", _DEFAULTS_PATH]
+        ]
+        testbase.assert_equal(len(reads), 1)
+        testbase.assert_equal(reads[0]["elevated"], elevated)
+        state_probes = [
+            c for c in runner.calls
+            if c["args"][:2] in (
+                ["systemctl", "is-active"], ["systemctl", "is-enabled"],
+            )
+        ]
+        testbase.assert_equal(len(state_probes), 2)
+        for call in state_probes:
+            testbase.assert_false(call["elevated"])
     return
 
 

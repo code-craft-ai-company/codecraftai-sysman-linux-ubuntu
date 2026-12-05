@@ -48,6 +48,8 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
+
 
 _OSCAP = "oscap"
 
@@ -242,6 +244,26 @@ class UbuntuSecurityComplianceManager(BaseFeatureManager):
     result_class = UbuntuSecurityComplianceActionResult
     status_class = UbuntuSecurityComplianceActionStatus
     feature_name = "security-compliance"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuSecurityComplianceManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuSecurityComplianceManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
 
     # ------------------------------------------------------------------
     # Read verbs

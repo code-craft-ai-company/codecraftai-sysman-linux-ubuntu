@@ -165,7 +165,7 @@ items (`[ ]`) identify remaining work.
 
 - [ ] 49. Elevation matrix test confirming writes elevate and
   reads do not.  Pilot covers reads via
-  `test_reads_never_elevate` and individual write verbs assert
+  `test_read_verbs_never_elevate` and individual write verbs assert
   `elevated=True`.
 
 - [ ] 50. Parser robustness on malformed INI / YAML inputs raising

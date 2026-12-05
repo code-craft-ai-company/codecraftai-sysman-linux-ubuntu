@@ -703,4 +703,4 @@ network = inventory.list_network_devices()
 7. `test_list_usb_devices_parses_lsusb_output`
 8. `test_get_firmware_info_parses_dmidecode_bios_output`
 9. `test_failed_command_raises_query_error`
-10. `test_reads_never_elevate`
+10. `test_read_verbs_never_elevate`

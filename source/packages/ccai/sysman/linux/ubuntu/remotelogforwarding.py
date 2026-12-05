@@ -57,6 +57,12 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.writesafety import (
+    find_config_token_problem,
+    find_config_value_problem,
+    find_path_component_problem,
+)
+
 
 # ----------------------------------------------------------------------
 # Module-level constants
@@ -427,6 +433,20 @@ class UbuntuRemoteLogForwardingManager(BaseFeatureManager):
 
             :returns: The :class:`UbuntuForwarderActionResult`.
         """
+        id_problem = find_path_component_problem(
+            field="forwarder id", value=id,
+        )
+        if id_problem is not None:
+            rejected = self._build_result(
+                status=UbuntuForwarderActionStatus.FAILED,
+                forwarder_id=id,
+                path=None,
+                command=[_RM],
+                message=id_problem,
+                stderr=id_problem,
+            )
+            return rejected
+
         active_path = self._dropin_path(name=id)
         disabled_path = active_path + _DISABLED_SUFFIX
 
@@ -518,6 +538,20 @@ class UbuntuRemoteLogForwardingManager(BaseFeatureManager):
 
             :returns: The :class:`UbuntuForwarderActionResult`.
         """
+        id_problem = find_path_component_problem(
+            field="forwarder id", value=id,
+        )
+        if id_problem is not None:
+            rejected = self._build_result(
+                status=UbuntuForwarderActionStatus.FAILED,
+                forwarder_id=id,
+                path=None,
+                command=[_MV],
+                message=id_problem,
+                stderr=id_problem,
+            )
+            return rejected
+
         active_path = self._dropin_path(name=id)
         disabled_path = active_path + _DISABLED_SUFFIX
 
@@ -614,6 +648,20 @@ class UbuntuRemoteLogForwardingManager(BaseFeatureManager):
 
             :returns: The :class:`UbuntuForwarderActionResult`.
         """
+        id_problem = find_path_component_problem(
+            field="forwarder id", value=id,
+        )
+        if id_problem is not None:
+            rejected = self._build_result(
+                status=UbuntuForwarderActionStatus.FAILED,
+                forwarder_id=id,
+                path=None,
+                command=[_MV],
+                message=id_problem,
+                stderr=id_problem,
+            )
+            return rejected
+
         active_path = self._dropin_path(name=id)
         disabled_path = active_path + _DISABLED_SUFFIX
 
@@ -974,11 +1022,39 @@ def _validate_spec(*, spec: UbuntuForwarderSpec) -> Optional[str]:
     if spec.id is None or len(spec.id) == 0:
         rtnval: Optional[str] = "spec.id is required"
         return rtnval
+    # The id becomes part of the drop-in file name.
+    problem = find_path_component_problem(field="spec.id", value=spec.id)
+    if problem is not None:
+        rtnval = problem
+        return rtnval
     if spec.host is None or len(spec.host) == 0:
         rtnval = "spec.host is required"
         return rtnval
+    # Every value below lands on one line of the drop-in; a line
+    # break would add an action of its own (a second collector).
+    problem = find_config_token_problem(
+        field="spec.host", value=spec.host, forbidden=";",
+    )
+    if problem is None:
+        problem = find_config_value_problem(
+            field="spec.selector", value=spec.selector,
+        )
+    if problem is None:
+        problem = find_config_token_problem(
+            field="spec.template", value=spec.template,
+        )
+    if problem is None:
+        problem = find_config_value_problem(
+            field="spec.tls_ca_cert", value=spec.tls_ca_cert,
+        )
+    if problem is not None:
+        rtnval = problem
+        return rtnval
     if spec.port is None:
         rtnval = "spec.port is required"
+        return rtnval
+    if isinstance(spec.port, bool) or not isinstance(spec.port, int):
+        rtnval = "spec.port must be an integer"
         return rtnval
     if spec.port <= 0:
         rtnval = "spec.port must be positive"

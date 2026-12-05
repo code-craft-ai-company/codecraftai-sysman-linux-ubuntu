@@ -20,7 +20,7 @@ package contributes exactly two things:
    `UbuntuPackageManager` rather than issuing `apt-get` itself.
 
 All system interaction happens through `ICommandRunner`; writes honour
-`config.elevated`, reads never elevate.
+`config.elevated`, read verbs never elevate.
 
 ---
 

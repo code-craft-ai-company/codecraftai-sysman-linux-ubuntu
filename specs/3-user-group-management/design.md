@@ -262,8 +262,10 @@ Callers may override the range via `UbuntuUserGroupManagerConfig.uid_min` /
 | lock state | `passwd -S <name>` |
 | get_group / list_groups | `getent group [<name>]` |
 
-All write commands pass `elevated=True` when the config enables it.  Read commands never
-elevate regardless of configuration.
+All write commands pass `elevated=True` when the config enables it.  Read verbs never
+elevate regardless of configuration.  The `passwd -S` probe of `lock_account` /
+`unlock_account` feeds the write and runs with its elevation (another user's status
+needs root).
 
 ---
 

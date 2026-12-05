@@ -211,7 +211,9 @@ run with root privileges, so that writes under `/etc/` succeed.
 3. WHEN `elevated=True` AND the user-scope target is the current user THE
    SYSTEM SHALL pass `elevated=False`.
 4. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` everywhere.
-5. WHEN performing reads THE SYSTEM SHALL NEVER pass `elevated=True`.
+5. WHEN performing read verbs THE SYSTEM SHALL NEVER pass `elevated=True` (read verbs
+   never elevate).  The `cat` a write verb runs before rewriting a file SHALL run with
+   the write's elevation.
 
 ---
 

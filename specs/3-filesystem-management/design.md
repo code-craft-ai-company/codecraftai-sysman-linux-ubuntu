@@ -236,7 +236,7 @@ operator annotations survive updates.
 | query_disk_usage | `df -B1 --output=size,used,avail,pcent <path>` |
 | directory / symlink existence checks | `stat <path>` (see `stat` verb) |
 
-All writes pass `elevated=True` when the config enables it.  Reads never elevate.
+All writes pass `elevated=True` when the config enables it.  Read verbs never elevate.
 
 ---
 

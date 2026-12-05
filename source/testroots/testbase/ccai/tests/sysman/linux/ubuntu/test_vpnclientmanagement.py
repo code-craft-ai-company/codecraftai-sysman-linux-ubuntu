@@ -629,7 +629,10 @@ def test_writes_pass_elevated_when_configured():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
+    """
+        Read verbs never pass ``elevated=True``.
+    """
     runner = _MockCommandRunner()
     _seed_dpkg_installed(runner=runner, pkg="tailscale")
     runner.results[("tailscale", "status", "--json")] = RunResult(
@@ -965,4 +968,136 @@ def test_twingate_repo_uses_signed_by_not_trusted_yes():
     body = tee_sources_calls[0]["stdin"] or ""
     assert "trusted=yes" not in body
     assert "signed-by=" in body
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: signing keys never pass through text stdout / stdin
+# (MYT-116) and an armored key is not stored as ``.gpg`` (MYT-629)
+# ----------------------------------------------------------------------
+
+
+def test_tailscale_keyring_is_downloaded_straight_to_the_file():
+    """
+        The binary ``.noarmor.gpg`` keyring is written by curl itself;
+        no ``tee`` receives key material on stdin.
+    """
+    runner = _MockCommandRunner()
+    _seed_dpkg_absent(runner=runner, pkg="tailscale")
+    manager = _make_manager(runner=runner, elevated=True)
+
+    result = manager.install_tailscale(
+        version=None, channel="stable", aspects=_ASPECTS,
+    )
+
+    assert result.status == UbuntuVPNActionStatus.SUCCESS
+    keyring = "/usr/share/keyrings/tailscale-archive-keyring.gpg"
+    curl_calls = [c for c in runner.calls if c["args"][0] == "curl"]
+    assert len(curl_calls) == 1
+    assert curl_calls[0]["args"] == [
+        "curl", "-fsSL", "-o", keyring,
+        "https://pkgs.tailscale.com/stable/ubuntu/jammy.noarmor.gpg",
+    ]
+    assert curl_calls[0]["elevated"] is True
+    assert curl_calls[0]["stdin"] is None
+    keyring_tee_calls = [
+        c for c in runner.calls
+        if c["args"][0] == "tee" and keyring in c["args"]
+    ]
+    assert keyring_tee_calls == []
+    return
+
+
+def test_twingate_armored_key_is_referenced_as_asc():
+    """
+        An ASCII-armored Twingate key is moved to the ``.asc`` name and
+        ``signed-by`` refers to that file.
+    """
+    runner = _MockCommandRunner()
+    _seed_dpkg_absent(runner=runner, pkg="twingate-connector")
+    gpg_path = "/usr/share/keyrings/twingate-archive-keyring.gpg"
+    asc_path = "/usr/share/keyrings/twingate-archive-keyring.asc"
+    probe_key = (
+        "grep", "-q", "-e", "-----BEGIN PGP PUBLIC KEY BLOCK-----", gpg_path,
+    )
+    runner.results[probe_key] = RunResult(exit_code=0, stdout="", stderr="")
+    manager = _make_manager(runner=runner, elevated=True)
+
+    result = manager.install_twingate_connector(
+        version=None, aspects=_ASPECTS,
+    )
+
+    assert result.status == UbuntuVPNActionStatus.SUCCESS
+    curl_calls = [c for c in runner.calls if c["args"][0] == "curl"]
+    assert len(curl_calls) == 1
+    assert curl_calls[0]["args"] == [
+        "curl", "-fsSL", "-o", gpg_path,
+        "https://packages.twingate.com/apt/gpg.key",
+    ]
+    move_calls = [c for c in runner.calls if c["args"][0] == "mv"]
+    assert len(move_calls) == 1
+    assert move_calls[0]["args"] == ["mv", "-f", gpg_path, asc_path]
+    assert move_calls[0]["elevated"] is True
+    sources_calls = [
+        c for c in runner.calls
+        if c["args"][0] == "tee"
+        and c["args"][-1].endswith("twingate.list")
+    ]
+    assert len(sources_calls) == 1
+    assert "signed-by={}]".format(asc_path) in sources_calls[0]["stdin"]
+    key_tee_calls = [
+        c for c in runner.calls
+        if c["args"][0] == "tee" and "keyring" in c["args"][-1]
+    ]
+    assert key_tee_calls == []
+    return
+
+
+def test_twingate_binary_key_keeps_the_gpg_name():
+    """
+        A key that is not armored stays at the configured ``.gpg`` path.
+    """
+    runner = _MockCommandRunner()
+    _seed_dpkg_absent(runner=runner, pkg="twingate-connector")
+    gpg_path = "/usr/share/keyrings/twingate-archive-keyring.gpg"
+    probe_key = (
+        "grep", "-q", "-e", "-----BEGIN PGP PUBLIC KEY BLOCK-----", gpg_path,
+    )
+    runner.results[probe_key] = RunResult(exit_code=1, stdout="", stderr="")
+    manager = _make_manager(runner=runner, elevated=True)
+
+    result = manager.install_twingate_connector(
+        version=None, aspects=_ASPECTS,
+    )
+
+    assert result.status == UbuntuVPNActionStatus.SUCCESS
+    move_calls = [c for c in runner.calls if c["args"][0] == "mv"]
+    assert move_calls == []
+    sources_calls = [
+        c for c in runner.calls
+        if c["args"][0] == "tee"
+        and c["args"][-1].endswith("twingate.list")
+    ]
+    assert len(sources_calls) == 1
+    assert "signed-by={}]".format(gpg_path) in sources_calls[0]["stdin"]
+    return
+
+
+def test_twingate_purge_removes_the_armored_key_too():
+    """
+        ``uninstall(purge=True)`` removes both keyring names.
+    """
+    runner = _MockCommandRunner()
+    _seed_dpkg_installed(runner=runner, pkg="twingate-connector")
+    manager = _make_manager(runner=runner, elevated=True)
+
+    manager.uninstall(
+        provider=VPNProvider.TWINGATE, purge=True, aspects=_ASPECTS,
+    )
+
+    rm_paths = [
+        c["args"][2] for c in runner.calls if c["args"][:2] == ["rm", "-f"]
+    ]
+    assert "/usr/share/keyrings/twingate-archive-keyring.gpg" in rm_paths
+    assert "/usr/share/keyrings/twingate-archive-keyring.asc" in rm_paths
     return

@@ -1097,7 +1097,11 @@ def _render_service_unit(*, spec: UbuntuTaskSpec) -> str:
     if spec.env is not None and len(spec.env) > 0:
         for key in sorted(spec.env.keys()):
             value = spec.env[key]
-            lines.append("Environment={}={}".format(key, value))
+            lines.append(
+                "Environment={}".format(
+                    _render_environment_assignment(key=key, value=value),
+                ),
+            )
 
     body = "\n".join(lines) + "\n"
     return body
@@ -1133,24 +1137,94 @@ def _render_timer_unit(*, spec: UbuntuTaskSpec) -> str:
 
 def _render_argv(*, argv: list[str]) -> str:
     """
-        Render an ``argv`` list as a single shell-safe string for
-        ``ExecStart=``.
+        Render an ``argv`` list as the value of ``ExecStart=``.
 
-        Tokens that contain spaces or shell metacharacters are wrapped
-        in double quotes with embedded double quotes escaped.
+        systemd expands ``%`` specifiers and ``$VAR`` references in a
+        command line and unquotes it with C-style escapes.  Each token
+        is therefore written so that it reaches the program unchanged:
+        ``%`` becomes ``%%``, ``$`` becomes ``$$`` (arguments only;
+        systemd does not substitute variables in the program path), a
+        lone ``;`` becomes ``\\;``, and a token holding whitespace,
+        quotes or backslashes is wrapped in double quotes with ``\\``,
+        ``"`` and line breaks escaped.  Plain tokens stay as they are.
 
         :param argv: The argument vector.
 
         :returns: A single-line string.
     """
     rendered: list[str] = []
-    for token in argv:
-        if any(ch.isspace() for ch in token) or '"' in token:
-            escaped = token.replace("\\", "\\\\").replace('"', '\\"')
-            rendered.append('"{}"'.format(escaped))
-        else:
-            rendered.append(token)
+    for index, token in enumerate(argv):
+        rendered.append(
+            _render_exec_token(token=token, is_program=(index == 0)),
+        )
     rtnval = " ".join(rendered)
+    return rtnval
+
+
+def _render_exec_token(*, token: str, is_program: bool) -> str:
+    """
+        Render one token of an ``ExecStart=`` command line.
+
+        :param token: The raw token.
+        :param is_program: True for the first token (the program).
+
+        :returns: The token as it must appear in the unit file.
+    """
+    text = token.replace("%", "%%")
+    if not is_program:
+        text = text.replace("$", "$$")
+
+    if text == ";":
+        rtnval = "\\;"
+        return rtnval
+
+    rtnval = _quote_unit_word(text=text)
+    return rtnval
+
+
+def _quote_unit_word(*, text: str) -> str:
+    """
+        Wrap a word in double quotes when systemd's unquoting would
+        otherwise split or alter it (whitespace, quotes, backslashes,
+        or an empty word); a plain word is returned unchanged.
+
+        :param text: The word (specifiers already escaped).
+
+        :returns: The word, quoted when needed.
+    """
+    needs_quotes = len(text) == 0
+    for character in text:
+        if character.isspace() or character in ('"', "'", "\\"):
+            needs_quotes = True
+            break
+
+    if not needs_quotes:
+        rtnval = text
+        return rtnval
+
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = escaped.replace("\n", "\\n").replace("\r", "\\r")
+    rtnval = '"{}"'.format(escaped)
+    return rtnval
+
+
+def _render_environment_assignment(*, key: str, value: str) -> str:
+    """
+        Render one ``KEY=value`` assignment for ``Environment=``.
+
+        ``Environment=`` takes a space-separated list of assignments,
+        so an assignment whose value holds whitespace must be quoted
+        as a whole (``"KEY=some value"``) or only its first word is
+        assigned.  ``%`` is doubled because specifiers are expanded
+        here as well; ``$`` has no special meaning in this setting.
+
+        :param key: The variable name.
+        :param value: The variable value.
+
+        :returns: The assignment as it must appear in the unit file.
+    """
+    assignment = "{}={}".format(key, value).replace("%", "%%")
+    rtnval = _quote_unit_word(text=assignment)
     return rtnval
 
 

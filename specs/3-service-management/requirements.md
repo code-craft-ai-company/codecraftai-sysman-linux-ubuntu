@@ -16,7 +16,7 @@ run — it provides the capability to do so reliably, idempotently, and auditabl
 system interaction happens through `ICommandRunner`; no direct `subprocess` call
 lives in the manager.  The abstract `ServiceScope.SYSTEM` maps to plain `systemctl
 …`; `ServiceScope.USER` adds the `--user` flag.  Writes in system scope pass
-`elevated=True` when the config allows; reads never elevate.
+`elevated=True` when the config allows; read verbs never elevate.
 
 ---
 

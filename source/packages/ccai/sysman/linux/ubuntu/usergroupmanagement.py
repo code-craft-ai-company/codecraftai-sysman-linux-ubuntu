@@ -14,9 +14,12 @@
         aspect composition compose uniformly.
 
     Elevation policy:
-        Every write verb honours ``config.elevated``.  Reads
-        (``get_user``, ``get_group``, ``list_users``, ``list_groups``,
-        idempotency probes) never elevate.
+        Every write verb honours ``config.elevated``.  Read verbs
+        (``get_user``, ``get_group``, ``list_users``, ``list_groups``)
+        never elevate.  The ``passwd -S`` lock probe of
+        ``lock_account`` / ``unlock_account`` feeds the write and runs
+        with the write's elevation (``passwd -S`` on another user's
+        account needs root).
 
     Password handling:
         ``set_password`` pipes ``"<user>:<password>\\n"`` to ``chpasswd``
@@ -459,7 +462,9 @@ class UbuntuUserGroupManager(BaseFeatureManager):
             )
             return dry
 
-        is_locked = self._is_account_locked(user=user)
+        is_locked = self._is_account_locked(
+            user=user, elevated=self._config.elevated,
+        )
         if is_locked:
             skipped = self._build_user_result(
                 status=UbuntuUserGroupActionStatus.SKIPPED,
@@ -494,8 +499,14 @@ class UbuntuUserGroupManager(BaseFeatureManager):
             )
             return dry
 
-        is_locked = self._is_account_locked(user=user)
-        if not is_locked:
+        # Only a probe that answered "not locked" skips the write.
+        # ``passwd -S`` fails for an operator who may not view the
+        # account; that says nothing about the lock, so the unlock is
+        # dispatched (``passwd -u`` on an unlocked account is safe).
+        lock_state = self._probe_account_locked(
+            user=user, elevated=self._config.elevated,
+        )
+        if lock_state is False:
             skipped = self._build_user_result(
                 status=UbuntuUserGroupActionStatus.SKIPPED,
                 name=user,
@@ -700,7 +711,7 @@ class UbuntuUserGroupManager(BaseFeatureManager):
             return rtnval
 
         groups = self._lookup_user_groups(name=name)
-        locked = self._is_account_locked(user=name)
+        locked = self._is_account_locked(user=name, elevated=False)
 
         rtnval = UbuntuUserInfo(
             name=passwd_entry["name"],
@@ -1093,27 +1104,53 @@ class UbuntuUserGroupManager(BaseFeatureManager):
         rtnval = stripped.split()
         return rtnval
 
-    def _is_account_locked(self, *, user: str) -> bool:
+    def _is_account_locked(self, *, user: str, elevated: bool) -> bool:
         """
             Run ``passwd -S <user>`` and inspect the second whitespace
             field.
 
             :param user: The login name to probe.
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation when the probe feeds a write.
 
             :returns: True when ``passwd -S`` reports an ``L`` flag in
-                      the second field; False otherwise.  Reads never
-                      elevate; on a non-zero exit ``False`` is returned
-                      so the caller decides how to surface absence.
+                      the second field; False otherwise.  When the
+                      probe cannot be evaluated
+                      ``False`` is returned.  Callers that must tell
+                      "not locked" from "unknown" use
+                      :meth:`_probe_account_locked`.
+        """
+        lock_state = self._probe_account_locked(user=user, elevated=elevated)
+        rtnval = lock_state is True
+        return rtnval
+
+    def _probe_account_locked(
+        self,
+        *,
+        user: str,
+        elevated: bool,
+    ) -> Optional[bool]:
+        """
+            Run ``passwd -S <user>`` and report the lock state.
+
+            :param user: The login name to probe.
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation when the probe feeds a write.
+
+            :returns: True when the second field is ``L``, False when
+                      it is another flag, and ``None`` when the probe
+                      failed or printed nothing usable (the state is
+                      unknown).
         """
         command = [_PASSWD, "-S", user]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
-            rtnval = False
+            rtnval: Optional[bool] = None
             return rtnval
 
         parts = run_result.stdout.split()
         if len(parts) < 2:
-            rtnval = False
+            rtnval = None
             return rtnval
 
         flag = parts[1]

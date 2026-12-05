@@ -71,6 +71,9 @@ _DEFAULT_TWINGATE_KEYRING_PATH = (
 )
 _TWINGATE_KEYRING_URL = "https://packages.twingate.com/apt/gpg.key"
 
+# First line of an ASCII-armored OpenPGP public key.
+_ARMORED_KEY_MARKER = "-----BEGIN PGP PUBLIC KEY BLOCK-----"
+
 
 @dataclass
 class UbuntuVPNClientManagerConfig(VPNClientManagerConfig):
@@ -782,11 +785,13 @@ class UbuntuVPNClientManager(VPNClientManagementBase):
                 channel, codename,
             )
         )
-        # The keyring is fetched and written without a shell: curl
-        # emits the key bytes on stdout, which are piped as stdin into
-        # a plain ``tee`` argv.  No ``bash -c``, no interpolated
+        # The keyring is fetched without a shell and written by curl
+        # itself (``-o``).  The ``.noarmor.gpg`` file is a binary
+        # OpenPGP keyring, so its bytes must never travel through the
+        # runner's text-mode stdout / stdin: decoding them either
+        # raises or corrupts the key.  No ``bash -c``, no interpolated
         # command string.
-        curl_command = ["curl", "-fsSL", keyring_url]
+        curl_command = ["curl", "-fsSL", "-o", keyring_path, keyring_url]
         curl_result: RunResult = self._runner.run(
             list(curl_command),
             elevated=run_elevated,
@@ -800,24 +805,6 @@ class UbuntuVPNClientManager(VPNClientManagementBase):
                 stdout=curl_result.stdout,
                 stderr=curl_result.stderr,
                 command=curl_command,
-            )
-            return rtnval
-
-        keyring_command = ["tee", keyring_path]
-        keyring_result: RunResult = self._runner.run(
-            list(keyring_command),
-            elevated=run_elevated,
-            stdin=curl_result.stdout or "",
-        )
-        if keyring_result.exit_code != 0:
-            rtnval = UbuntuVPNActionResult(
-                status=VPNActionStatus.FAILED,
-                provider=VPNProvider.TAILSCALE,
-                detail="tailscale keyring write failed",
-                exit_code=keyring_result.exit_code,
-                stdout=keyring_result.stdout,
-                stderr=keyring_result.stderr,
-                command=keyring_command,
             )
             return rtnval
 
@@ -896,7 +883,11 @@ class UbuntuVPNClientManager(VPNClientManagementBase):
         # Fetch and install the Twingate signing key so the apt source
         # can use ``signed-by`` instead of disabling verification with
         # ``[trusted=yes]`` (the former MITM / unsigned-package risk).
-        curl_command = ["curl", "-fsSL", _TWINGATE_KEYRING_URL]
+        # curl writes the key file itself (``-o``) so the key bytes
+        # never travel through the runner's text-mode stdout / stdin.
+        curl_command = [
+            "curl", "-fsSL", "-o", keyring_path, _TWINGATE_KEYRING_URL,
+        ]
         curl_result: RunResult = self._runner.run(
             list(curl_command),
             elevated=run_elevated,
@@ -913,28 +904,53 @@ class UbuntuVPNClientManager(VPNClientManagementBase):
             )
             return rtnval
 
-        keyring_command = ["tee", keyring_path]
-        keyring_result: RunResult = self._runner.run(
-            list(keyring_command),
-            elevated=run_elevated,
-            stdin=curl_result.stdout or "",
+        # apt decides the keyring format from the file extension: a
+        # ``.gpg`` file must be a binary keyring and an ASCII-armored
+        # key must be named ``.asc``.  The vendor publishes an armored
+        # key, so the downloaded file is checked and, when armored,
+        # moved to the ``.asc`` name that ``signed-by`` then refers to.
+        signed_by_path = keyring_path
+        probe_command = [
+            "grep", "-q", "-e", _ARMORED_KEY_MARKER, keyring_path,
+        ]
+        probe_result: RunResult = self._runner.run(
+            list(probe_command),
+            elevated=False,
         )
-        if keyring_result.exit_code != 0:
+        if probe_result.exit_code == 0:
+            signed_by_path = _armored_keyring_path(path=keyring_path)
+            move_command = ["mv", "-f", keyring_path, signed_by_path]
+            move_result: RunResult = self._runner.run(
+                list(move_command),
+                elevated=run_elevated,
+            )
+            if move_result.exit_code != 0:
+                rtnval = UbuntuVPNActionResult(
+                    status=VPNActionStatus.FAILED,
+                    provider=VPNProvider.TWINGATE,
+                    detail="twingate keyring write failed",
+                    exit_code=move_result.exit_code,
+                    stdout=move_result.stdout,
+                    stderr=move_result.stderr,
+                    command=move_command,
+                )
+                return rtnval
+        elif probe_result.exit_code != 1:
             rtnval = UbuntuVPNActionResult(
                 status=VPNActionStatus.FAILED,
                 provider=VPNProvider.TWINGATE,
-                detail="twingate keyring write failed",
-                exit_code=keyring_result.exit_code,
-                stdout=keyring_result.stdout,
-                stderr=keyring_result.stderr,
-                command=keyring_command,
+                detail="twingate keyring format probe failed",
+                exit_code=probe_result.exit_code,
+                stdout=probe_result.stdout,
+                stderr=probe_result.stderr,
+                command=probe_command,
             )
             return rtnval
 
         sources_line = (
             "deb [signed-by={path}] "
             "https://packages.twingate.com/apt/ /"
-        ).format(path=keyring_path)
+        ).format(path=signed_by_path)
         sources_command = ["tee", sources_path]
         sources_result: RunResult = self._runner.run(
             list(sources_command),
@@ -1057,6 +1073,23 @@ def _provider_pkg(*, provider: VPNProvider) -> str:
     raise ValueError(err_msg)
 
 
+def _armored_keyring_path(*, path: str) -> str:
+    """
+        Return the file name an ASCII-armored copy of a keyring must
+        carry for apt to accept it in ``signed-by``: the ``.gpg``
+        suffix (binary keyring) replaced by ``.asc``.
+
+        :param path: The configured keyring path.
+
+        :returns: The ``.asc`` path.
+    """
+    if path.endswith(".gpg"):
+        rtnval = path[:-len(".gpg")] + ".asc"
+    else:
+        rtnval = path + ".asc"
+    return rtnval
+
+
 def _purge_cleanup_paths(
     *,
     provider: VPNProvider,
@@ -1078,6 +1111,7 @@ def _purge_cleanup_paths(
             config.twingate_sources_path,
             config.twingate_config_path,
             config.twingate_keyring_path,
+            _armored_keyring_path(path=config.twingate_keyring_path),
         ]
         return rtnval
 

@@ -475,8 +475,10 @@ this module.
 3. **Strict-monotonic SOA serial.** Every record-write bumps
    the serial by either rolling forward to today's date or
    incrementing the existing value.
-4. **Reads never elevate.** `cat`, `test -e`,
-   `named-checkconf -p`, `rndc zonestatus`.
+4. **Read verbs never elevate.** `cat`, `test -e`,
+   `named-checkconf -p`, `rndc zonestatus`.  The `cat` of
+   `named.conf.local` / a zone file that a write verb rewrites from
+   runs with the write's elevation.
 5. **Dry-run honours.** Every mutating dispatch is gated on
    `config.dry_run is False`.
 

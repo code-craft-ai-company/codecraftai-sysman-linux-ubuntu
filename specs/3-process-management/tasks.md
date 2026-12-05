@@ -4,7 +4,7 @@ Checked items (`[x]`) are implemented and covered by tests.  Unchecked
 items (`[ ]`) identify remaining work.
 
 This feature mixes read and write verbs.  Writes are dry-run-aware and
-idempotent where the verb's nature permits; reads never elevate.
+idempotent where the verb's nature permits; read verbs never elevate.
 
 ## Module and Models
 
@@ -89,7 +89,7 @@ idempotent where the verb's nature permits; reads never elevate.
 - [x] 30. `test_set_process_priority_skipped_when_already_matches`
 - [x] 31. `test_find_processes_by_name_parses_pgrep_output`
 - [x] 32. `test_failed_command_returns_failed_or_raises_on_read`
-- [x] 33. `test_reads_never_elevate`
+- [x] 33. `test_read_verbs_never_elevate`
 
 ## Gaps (specified but not implemented)
 

@@ -28,7 +28,8 @@
           ``cat`` / ``tee`` against the chrony config and
           ``systemctl`` against the chrony service.
         * :data:`UbuntuTimeBackend.TIMESYNCD` — ``timedatectl status``,
-          ``timedatectl show``, ``timedatectl set-ntp`` plus
+          ``timedatectl show`` / ``show-timesync``, ``timedatectl
+          set-ntp`` plus
           ``cat`` / ``tee`` against ``/etc/systemd/timesyncd.conf`` and
           ``systemctl`` against ``systemd-timesyncd``.
         * :data:`UbuntuTimeBackend.NTPD` — accepted by the config enum but
@@ -51,6 +52,8 @@ from ccai.sysman.common.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+
+from ccai.sysman.linux.ubuntu.typedconfig import resolve_typed_config
 
 
 _CHRONYC = "chronyc"
@@ -233,6 +236,26 @@ class UbuntuPrecisionTimeManager(BaseFeatureManager):
     status_class = UbuntuPrecisionTimeActionStatus
     feature_name = "precision-time-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[FeatureConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every operation.
+            :param config: Manager configuration.  When omitted, or
+                           when a plain :class:`FeatureConfig` is
+                           passed, a :class:`UbuntuPrecisionTimeManagerConfig`
+                           with default feature settings is used
+                           (``dry_run`` and ``elevated`` are kept).
+        """
+        typed_config = resolve_typed_config(
+            config=config,
+            config_class=UbuntuPrecisionTimeManagerConfig,
+        )
+        super().__init__(runner=runner, config=typed_config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs
     # ------------------------------------------------------------------
@@ -278,8 +301,8 @@ class UbuntuPrecisionTimeManager(BaseFeatureManager):
             Enumerate currently configured upstream time sources.
 
             Routes to ``chronyc sources`` under the chrony backend or
-            ``timedatectl show`` under the timesyncd backend.  Never
-            elevates.
+            ``timedatectl show`` plus ``timedatectl show-timesync``
+            under the timesyncd backend.  Never elevates.
 
             :returns: One :class:`UbuntuTimeSourceInfo` per source.  May
                       be empty when no sources are configured or the
@@ -302,8 +325,8 @@ class UbuntuPrecisionTimeManager(BaseFeatureManager):
             Read the current drift snapshot.
 
             Routes to ``chronyc tracking`` under the chrony backend or
-            ``timedatectl show`` under the timesyncd backend.  Never
-            elevates.
+            ``timedatectl show-timesync`` under the timesyncd backend.
+            Never elevates.
 
             :returns: The :class:`UbuntuTimeDrift`.
             :raises UbuntuPrecisionTimeQueryError: When the backend tool
@@ -701,24 +724,33 @@ class UbuntuPrecisionTimeManager(BaseFeatureManager):
 
             :returns: One :class:`UbuntuTimeSourceInfo` per source.
         """
-        command = [
+        # ``timedatectl show`` exposes only the timedated properties
+        # (NTP, NTPSynchronized); the server properties belong to
+        # systemd-timesyncd and are read with ``show-timesync``.
+        show_command = [
             _TIMEDATECTL, "show",
             "--property=NTP",
             "--property=NTPSynchronized",
+        ]
+        timesync_command = [
+            _TIMEDATECTL, "show-timesync",
             "--property=SystemNTPServers",
             "--property=FallbackNTPServers",
             "--property=ServerName",
             "--property=ServerAddress",
         ]
-        run_result = self._runner.run(list(command), elevated=False)
-        if run_result.exit_code != 0:
-            raise UbuntuPrecisionTimeQueryError(
-                command=command,
-                exit_code=run_result.exit_code,
-                stderr=run_result.stderr or "",
-            )
+        outputs: list = []
+        for command in (show_command, timesync_command):
+            run_result = self._runner.run(list(command), elevated=False)
+            if run_result.exit_code != 0:
+                raise UbuntuPrecisionTimeQueryError(
+                    command=command,
+                    exit_code=run_result.exit_code,
+                    stderr=run_result.stderr or "",
+                )
+            outputs.append(run_result.stdout)
 
-        rtnval = _parse_timedatectl_show_sources(text=run_result.stdout)
+        rtnval = _parse_timedatectl_show_sources(text="\n".join(outputs))
         return rtnval
 
     def _timesyncd_get_drift(self) -> UbuntuTimeDrift:
@@ -728,7 +760,7 @@ class UbuntuPrecisionTimeManager(BaseFeatureManager):
             :returns: The :class:`UbuntuTimeDrift`.
         """
         command = [
-            _TIMEDATECTL, "show",
+            _TIMEDATECTL, "show-timesync",
             "--property=NTPMessage",
             "--property=ServerName",
         ]
@@ -1430,7 +1462,8 @@ def _parse_timedatectl_show_sources(
     *, text: str,
 ) -> list[UbuntuTimeSourceInfo]:
     """
-        Parse ``timedatectl show --property=...`` source listing.
+        Parse the ``timedatectl show`` / ``show-timesync
+        --property=...`` source listing.
 
         :param text: Raw stdout.
 
@@ -1475,8 +1508,8 @@ def _parse_timedatectl_show_sources(
 
 def _parse_timedatectl_show_drift(*, text: str) -> UbuntuTimeDrift:
     """
-        Parse ``timedatectl show --property=NTPMessage`` to extract a
-        drift snapshot.
+        Parse ``timedatectl show-timesync --property=NTPMessage`` to
+        extract a drift snapshot.
 
         ``timedatectl`` reports an ``NTPMessage`` blob like::
 

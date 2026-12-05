@@ -278,7 +278,7 @@ def test_list_vms_raises_on_unexpected_failure():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Read verbs (``list_vms``, ``get_vm_info``, ``list_snapshots``)
         always pass ``elevated=False`` to the runner, regardless of

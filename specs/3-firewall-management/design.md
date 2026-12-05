@@ -212,8 +212,10 @@ All write commands pass `elevated=True` when the config enables it.
 | Query zone / state detail | `ufw status verbose` |
 | Query running state | `ufw status` |
 
-ufw itself requires root to execute even the read commands on most installations.  Per
-the contract, reads MUST NOT pass `elevated=True`; a non-root runner that encounters the
+ufw itself requires root to execute even the read commands on most installations.  Read
+verbs MUST NOT pass `elevated=True` (read verbs never elevate).  The `ufw status verbose`
+idempotency probe inside a write verb feeds that write, so it runs with the write's
+elevation (`config.elevated`).  A non-root runner that encounters the
 resulting permission denial will surface it through the command runner and the manager
 will translate it into a `UbuntuFirewallQueryError` (for `query_zone`/`query_all_zones`)
 or a `UbuntuFirewallState(running=False, default_zone="")` (for `query_state`).
@@ -473,9 +475,9 @@ with `status=FAILED`.
 
 **Validates: Requirements 12.1**
 
-### Property 27: No Elevation for Read Operations
+### Property 27: No Elevation for Read Verbs
 
-*For any* read operation (`query_zone`, `query_all_zones`, `query_state`), the command runner should never be invoked with `elevated=True` regardless of the elevation configuration.
+*For any* read verb (`query_zone`, `query_all_zones`, `query_state`), the command runner should never be invoked with `elevated=True` regardless of the elevation configuration (read verbs never elevate).  The idempotency probe of a write verb runs with the write's elevation.
 
 **Validates: Requirements 12.2**
 

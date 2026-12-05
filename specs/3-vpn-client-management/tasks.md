@@ -83,7 +83,7 @@
 - [x] 33. `test_uninstall_tailscale_purge_removes_repo_files`.
 - [x] 34. `test_dry_run_short_circuits_every_write_verb`.
 - [x] 35. `test_writes_pass_elevated_when_configured`.
-- [x] 36. `test_reads_never_elevate`.
+- [x] 36. `test_read_verbs_never_elevate`.
 
 ## Tests — Property (hypothesis)
 

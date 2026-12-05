@@ -620,9 +620,9 @@ def test_writes_elevate_per_policy():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Read-only verbs never pass ``elevated=True`` even when the
+        Read verbs never pass ``elevated=True`` even when the
         config is configured to elevate.
     """
     runner = _MockCommandRunner()

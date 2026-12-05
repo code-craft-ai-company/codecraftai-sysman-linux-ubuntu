@@ -95,7 +95,7 @@ guards, no mutating operations.
 - [x] 28. `test_list_usb_devices_parses_lsusb_output`
 - [x] 29. `test_get_firmware_info_parses_dmidecode_bios_output`
 - [x] 30. `test_failed_command_raises_query_error`
-- [x] 31. `test_reads_never_elevate`
+- [x] 31. `test_read_verbs_never_elevate`
 
 ## Gaps (specified but not implemented)
 
@@ -103,7 +103,7 @@ guards, no mutating operations.
   `config.elevated=True`.  The contract permits passing
   `elevated=True` to DMI-class sub-queries when the caller has
   asked for elevation, but the pilot intentionally hard-codes
-  `elevated=False` so that the "reads never elevate" property is
+  `elevated=False` so that the "read verbs never elevate" property is
   unambiguous in the first delivered increment.
 
 - [ ] 33. `secure_boot` detection via the

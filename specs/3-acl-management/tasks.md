@@ -104,7 +104,7 @@
 - [x] `test_copy_acl_invokes_setfacl`.
 - [x] `test_copy_acl_skipped_when_match`.
 - [x] `test_writes_elevate`.
-- [x] `test_reads_never_elevate`.
+- [x] `test_read_verbs_never_elevate`.
 - [x] `test_failed_command_surfaces_stderr`.
 - [x] `test_get_acl_raises_on_failure`.
 

@@ -675,10 +675,10 @@ def test_writes_elevate():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Reads MUST NOT pass ``elevated=True`` even when the config
-        requests it.
+        Read verbs MUST NOT pass ``elevated=True`` even when the
+        config requests it.
     """
     runner = _MockCommandRunner()
     runner.results[("postconf", "-n")] = _ok(stdout="myhostname = h\n")
@@ -820,4 +820,114 @@ def test_parse_mailq_active_marker():
     testbase.assert_equal(status.pending_count, 1)
     testbase.assert_equal(status.deferred_count, 2)
     testbase.assert_equal(status.total_size_bytes, 1024)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: continuation lines, failed reads and alias validation
+# (MYT-481, MYT-188, MYT-246)
+# ----------------------------------------------------------------------
+
+
+_CONTINUED_ALIASES = (
+    "postmaster: root\n"
+    "root: myron\n"
+    "admins: alice,\n"
+    "    bob\n"
+    "ops: carol\n"
+)
+
+
+def test_remove_alias_drops_the_continuation_lines_of_the_entry():
+    """
+        Removing an alias removes its continuation lines too; left
+        behind they would attach to the alias above.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _ALIASES_PATH)] = _ok(stdout=_CONTINUED_ALIASES)
+    runner.default_result = _ok()
+
+    manager = UbuntuMailTransportManager(
+        runner=runner,
+        config=UbuntuMtaManagerConfig(elevated=True),
+    )
+    result = manager.remove_alias(local="admins")
+
+    testbase.assert_equal(result.status, UbuntuMtaActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        "postmaster: root\nroot: myron\nops: carol\n",
+    )
+    return
+
+
+def test_add_alias_replaces_the_continuation_lines_of_the_entry():
+    """
+        Replacing an alias replaces the whole logical entry; the old
+        continuation targets do not stay on the alias.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _ALIASES_PATH)] = _ok(stdout=_CONTINUED_ALIASES)
+    runner.default_result = _ok()
+
+    manager = UbuntuMailTransportManager(
+        runner=runner,
+        config=UbuntuMtaManagerConfig(elevated=True),
+    )
+    result = manager.add_alias(local="admins", remote="dave")
+
+    testbase.assert_equal(result.status, UbuntuMtaActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(
+        tee_calls[0]["stdin"],
+        "postmaster: root\nroot: myron\nadmins: dave\nops: carol\n",
+    )
+    return
+
+
+def test_add_alias_fails_when_aliases_file_cannot_be_read():
+    """
+        A failed read of the aliases file (other than a missing file)
+        stops add_alias before the file is replaced.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _ALIASES_PATH)] = RunResult(
+        exit_code=1, stdout="", stderr="cat: Input/output error",
+    )
+    runner.default_result = _ok()
+
+    manager = UbuntuMailTransportManager(
+        runner=runner,
+        config=UbuntuMtaManagerConfig(elevated=True),
+    )
+    result = manager.add_alias(local="alice", remote="alice@example.com")
+
+    testbase.assert_equal(result.status, UbuntuMtaActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["cat", _ALIASES_PATH])
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_add_alias_rejects_a_target_with_a_line_break():
+    """
+        A target carrying a line break would add an alias of its own
+        (for example one that pipes mail to a command).
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok()
+
+    manager = UbuntuMailTransportManager(
+        runner=runner,
+        config=UbuntuMtaManagerConfig(elevated=True),
+    )
+    result = manager.add_alias(
+        local="alice", remote="alice@example.com\nroot: |/tmp/run",
+    )
+
+    testbase.assert_equal(result.status, UbuntuMtaActionStatus.FAILED)
+    testbase.assert_equal(runner.calls, [])
     return

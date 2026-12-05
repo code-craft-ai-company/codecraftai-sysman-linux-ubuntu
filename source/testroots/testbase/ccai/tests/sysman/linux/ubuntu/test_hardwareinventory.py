@@ -488,7 +488,7 @@ def test_failed_command_raises_query_error():
     return
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
         Every read verb dispatches with ``elevated=False`` regardless of
         ``config.elevated``.

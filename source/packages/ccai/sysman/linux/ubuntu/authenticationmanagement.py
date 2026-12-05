@@ -17,10 +17,9 @@
     | ``set_auth_config``         | ``cat`` + parse + render +        |
     |                             | ``tee /etc/pam.d/<svc>``          |
     +-----------------------------+-----------------------------------+
-    | ``list_auth_methods``       | ``pam-auth-update --list``        |
-    |                             | merged with ``ls -1`` of the      |
-    |                             | configs dir + ``cat`` of each     |
-    |                             | profile file                      |
+    | ``list_auth_methods``       | ``ls -1`` of the configs dir +    |
+    |                             | ``cat`` of each profile file +    |
+    |                             | ``cat /etc/pam.d/common-*``       |
     +-----------------------------+-----------------------------------+
     | ``enable_method``           | ``pam-auth-update --enable        |
     |                             | <name>``                          |
@@ -33,9 +32,10 @@
     +-----------------------------+-----------------------------------+
 
     File I/O policy:
-        Reads use ``cat`` with ``elevated=False``; writes use
-        ``tee`` with ``elevated=True`` and the new content piped on
-        ``stdin``.  This module does NOT consume an
+        Read verbs use ``cat`` with ``elevated=False``; writes use
+        ``tee`` with ``config.elevated`` and the new content piped on
+        ``stdin`` (the read a write makes first uses the same
+        elevation).  This module does NOT consume an
         :class:`IFileOperator`.
 
     Idempotency model:
@@ -44,11 +44,25 @@
         returns ``SKIPPED`` without invoking the runner for the
         write.
 
+    Enabled-profile detection:
+        ``pam-auth-update`` has no listing option (it accepts only
+        ``--package``, ``--remove``, ``--enable``, ``--disable``,
+        ``--force`` and ``--root``; anything else starts a normal
+        run).  A profile counts as enabled when every PAM module its
+        ``Auth`` / ``Account`` / ``Session`` / ``Password`` bodies
+        (or their ``-Initial`` variants) name appears in the matching
+        ``/etc/pam.d/common-<type>`` file that ``pam-auth-update``
+        generates.  ``pam-auth-update`` is never run by a read.
+
     Elevation policy:
         Write verbs (``set_auth_config``, ``enable_method``,
-        ``disable_method``) honour ``config.elevated``.  Reads
+        ``disable_method``) honour ``config.elevated``.  Read verbs
         (``get_auth_config``, ``list_auth_methods``,
-        ``validate_auth_config``) never elevate.
+        ``validate_auth_config``) never elevate.  The reads a write
+        verb makes before writing (the PAM file ``set_auth_config``
+        rewrites, the profile / ``common-*`` reads of the
+        ``enable_method`` / ``disable_method`` probe) feed the write
+        and run with its elevation.
 
     Stack-syntax caveat:
         The PAM stack parser strips comments and blank lines.  A
@@ -70,6 +84,8 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.linux.ubuntu.writesafety import read_for_write
+
 
 # ----------------------------------------------------------------------
 # Module-level constants
@@ -82,6 +98,15 @@ _PAM_AUTH_UPDATE = "pam-auth-update"
 
 _DEFAULT_PAM_DIR = "/etc/pam.d"
 _DEFAULT_PAM_CONFIGS_DIR = "/usr/share/pam-configs"
+
+# Profile-file body keys and the pam-auth-update generated
+# ``common-<type>`` file each one is written to.
+_PROFILE_BODY_FILES = (
+    ("Auth", "common-auth"),
+    ("Account", "common-account"),
+    ("Session", "common-session"),
+    ("Password", "common-password"),
+)
 
 _AUTH_KIND_LOGIN = "LOGIN"
 _AUTH_KIND_SUDO = "SUDO"
@@ -209,9 +234,9 @@ class UbuntuAuthMethodInfo:
 
         :param name: Profile name (matches the basename under
                      ``/usr/share/pam-configs/``).
-        :param enabled: Whether the profile is currently enabled
-                        in the live ``pam-auth-update --list``
-                        output.
+        :param enabled: Whether the profile is currently enabled:
+                        every PAM module its bodies name is present
+                        in the matching ``/etc/pam.d/common-*`` file.
         :param description: Human-readable description from the
                             profile file's ``Name:`` field, if
                             available.
@@ -419,24 +444,35 @@ class UbuntuAuthenticationManager(BaseFeatureManager):
             Enumerate the registered ``pam-auth-update`` profiles
             and their enabled state.
 
+            A profile is enabled when every PAM module its bodies name
+            appears in the matching ``/etc/pam.d/common-*`` file (see
+            the module docstring).  ``pam-auth-update`` itself is not
+            run: it has no listing option.
+
             :returns: A ``list[UbuntuAuthMethodInfo]``.
         """
-        update_command = [
-            self._typed_config().pam_auth_update, "--list",
-        ]
-        update_result = self._runner.run(
-            list(update_command), elevated=False,
-        )
+        methods, _ = self._collect_auth_methods(elevated=False)
+        rtnval = methods
+        return rtnval
 
-        live_state: dict = {}
-        if update_result.exit_code == 0:
-            live_state = _parse_pam_auth_update_list(
-                text=update_result.stdout,
-            )
+    def _collect_auth_methods(self, *, elevated: bool) -> tuple:
+        """
+            Implementation of :meth:`list_auth_methods`.
 
+            :param elevated: ``False`` for the read verb; the write's
+                             elevation when the result feeds
+                             ``enable_method`` / ``disable_method``.
+
+            :returns: ``(methods, unknown)``: the
+                      ``list[UbuntuAuthMethodInfo]`` and the set of
+                      profile names whose state could not be decided
+                      because a ``common-*`` file they depend on could
+                      not be read (those are reported
+                      ``enabled=False``).
+        """
         configs_dir = self._typed_config().pam_configs_dir
         ls_command = [_LS, "-1", configs_dir]
-        ls_result = self._runner.run(list(ls_command), elevated=False)
+        ls_result = self._runner.run(list(ls_command), elevated=elevated)
 
         registered_names: list = []
         if ls_result.exit_code == 0:
@@ -446,16 +482,16 @@ class UbuntuAuthenticationManager(BaseFeatureManager):
                     continue
                 registered_names.append(stripped)
 
-        merged: dict = {}
-        for name, value in live_state.items():
-            enabled_flag, description_text = value
-            merged[name] = (enabled_flag, description_text, None)
-
-        for name in registered_names:
+        # ``common-<type>`` basename -> set of module basenames, or
+        # ``None`` when the file could not be read.
+        common_modules: dict = {}
+        unknown: set = set()
+        rtnval: list = []
+        for name in sorted(set(registered_names)):
             profile_path = "{}/{}".format(configs_dir, name)
             profile_command = [_CAT, profile_path]
             profile_result = self._runner.run(
-                list(profile_command), elevated=False,
+                list(profile_command), elevated=elevated,
             )
             if profile_result.exit_code != 0:
                 continue
@@ -463,33 +499,104 @@ class UbuntuAuthenticationManager(BaseFeatureManager):
             parsed_keys = _parse_pam_config_profile(
                 text=profile_result.stdout,
             )
-            description_text = parsed_keys.get("Name")
-            module_path_text = parsed_keys.get("ModulePath")
 
-            if name in merged:
-                existing_enabled, existing_desc, _ = merged[name]
-                if existing_desc is None:
-                    use_desc = description_text
-                else:
-                    use_desc = existing_desc
-                merged[name] = (
-                    existing_enabled, use_desc, module_path_text,
-                )
-            else:
-                merged[name] = (
-                    False, description_text, module_path_text,
-                )
+            enabled_state = self._profile_enabled_state(
+                parsed_keys=parsed_keys,
+                common_modules=common_modules,
+                elevated=elevated,
+            )
+            if enabled_state is None:
+                unknown.add(name)
 
-        rtnval: list = []
-        for name in sorted(merged.keys()):
-            enabled_flag, description_text, module_path_text = merged[name]
             info = UbuntuAuthMethodInfo(
                 name=name,
-                enabled=enabled_flag,
-                description=description_text,
-                module_path=module_path_text,
+                enabled=enabled_state is True,
+                description=parsed_keys.get("Name"),
+                module_path=parsed_keys.get("ModulePath"),
             )
             rtnval.append(info)
+        return (rtnval, unknown)
+
+    def _profile_enabled_state(
+        self,
+        *,
+        parsed_keys: dict,
+        common_modules: dict,
+        elevated: bool,
+    ) -> Optional[bool]:
+        """
+            Decide whether one profile is enabled from the
+            ``common-*`` files.
+
+            :param parsed_keys: The profile, as parsed by
+                                :func:`_parse_pam_config_profile`.
+            :param common_modules: Cache of ``common-*`` basename ->
+                                   module set (``None`` when the file
+                                   could not be read); filled here.
+            :param elevated: Elevation for the ``common-*`` reads.
+
+            :returns: True when every module the profile names is
+                      present, False when one is missing or the
+                      profile names none, ``None`` when a file needed
+                      for the answer could not be read.
+        """
+        checked_any = False
+        rtnval: Optional[bool] = True
+        for body_key, common_name in _PROFILE_BODY_FILES:
+            wanted = _profile_body_modules(
+                parsed_keys=parsed_keys, body_key=body_key,
+            )
+            if len(wanted) == 0:
+                continue
+            checked_any = True
+
+            if common_name not in common_modules:
+                common_modules[common_name] = self._read_common_modules(
+                    basename=common_name, elevated=elevated,
+                )
+            present = common_modules[common_name]
+            if present is None:
+                rtnval = None
+                continue
+            if not wanted.issubset(present):
+                rtnval = False
+                break
+
+        if not checked_any:
+            rtnval = False
+        return rtnval
+
+    def _read_common_modules(
+        self,
+        *,
+        basename: str,
+        elevated: bool,
+    ) -> Optional[set]:
+        """
+            Read ``<pam_dir>/<basename>`` and return the basenames of
+            the PAM modules it references.
+
+            :param basename: A ``common-<type>`` file name.
+            :param elevated: Elevation for the read.
+
+            :returns: The module basenames (empty for a missing file),
+                      or ``None`` when the file could not be read.
+        """
+        path = self._pam_path(basename=basename)
+        content, read_failure = read_for_write(
+            runner=self._runner, path=path, elevated=elevated,
+        )
+        if read_failure is not None:
+            rtnval: Optional[set] = None
+            return rtnval
+
+        rtnval = set()
+        if content is None:
+            return rtnval
+        for entry in _parse_pam_stack(content=content):
+            if entry.module_type == "@include":
+                continue
+            rtnval.add(os.path.basename(entry.module_path))
         return rtnval
 
     def validate_auth_config(self, subsystem) -> UbuntuAuthValidationResult:
@@ -600,7 +707,20 @@ class UbuntuAuthenticationManager(BaseFeatureManager):
         path = self._pam_path(basename=basename)
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        # The whole file is written back, so a read that failed for
+        # any reason other than a missing file stops the verb.
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, path],
+                subsystem=basename,
+                method=None,
+            )
+            return failed
         existing_content = "" if existing is None else existing
         rendered_content = _render_pam_stack(entries=config.entries)
 
@@ -656,7 +776,9 @@ class UbuntuAuthenticationManager(BaseFeatureManager):
             self._typed_config().pam_auth_update, "--enable", name,
         ]
 
-        methods = self.list_auth_methods()
+        methods, _ = self._collect_auth_methods(
+            elevated=self._config.elevated,
+        )
         registered: Optional[UbuntuAuthMethodInfo] = None
         for entry in methods:
             if entry.name == name:
@@ -720,7 +842,9 @@ class UbuntuAuthenticationManager(BaseFeatureManager):
             self._typed_config().pam_auth_update, "--disable", name,
         ]
 
-        methods = self.list_auth_methods()
+        methods, unknown = self._collect_auth_methods(
+            elevated=self._config.elevated,
+        )
         registered: Optional[UbuntuAuthMethodInfo] = None
         for entry in methods:
             if entry.name == name:
@@ -737,7 +861,10 @@ class UbuntuAuthenticationManager(BaseFeatureManager):
             )
             return skipped
 
-        if not registered.enabled:
+        # A state that could not be read is not "disabled": the
+        # disable is dispatched (pam-auth-update --disable of a
+        # disabled profile is harmless).
+        if not registered.enabled and name not in unknown:
             skipped = self._build_result(
                 status=UbuntuAuthActionStatus.SKIPPED,
                 subsystem=None,
@@ -1075,88 +1202,6 @@ def _render_pam_stack(*, entries: list) -> str:
 
 
 # ----------------------------------------------------------------------
-# Module-level helpers — pam-auth-update --list parser
-# ----------------------------------------------------------------------
-
-
-def _parse_pam_auth_update_list(*, text: str) -> dict:
-    """
-        Parse the ``pam-auth-update --list`` output.
-
-        Output shape (Ubuntu 22.04+):
-
-            PAM configurations available:
-            unix    Unix authentication           [Enabled]
-            krb5    Kerberos authentication       [Disabled]
-
-        Older releases use a slightly different schema; the parser
-        is tolerant of both.
-
-        :param text: The raw stdout.
-
-        :returns: A ``dict[str, tuple[bool, str]]`` keyed by name.
-    """
-    rtnval: dict = {}
-    for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if len(stripped) == 0:
-            continue
-        lower_line = stripped.lower()
-        if lower_line.startswith("pam configurations") or lower_line.startswith("pam-auth-update"):
-            continue
-
-        tokens = stripped.split(None, 1)
-        if len(tokens) < 1:
-            continue
-
-        name = tokens[0]
-        remainder = tokens[1] if len(tokens) == 2 else ""
-
-        enabled_flag, description_text = _parse_pam_list_remainder(
-            remainder=remainder,
-        )
-        rtnval[name] = (enabled_flag, description_text)
-    return rtnval
-
-
-def _parse_pam_list_remainder(*, remainder: str) -> tuple:
-    """
-        Parse the description / state portion of one
-        ``pam-auth-update --list`` line.
-
-        :param remainder: The text following the leading name token.
-
-        :returns: ``(enabled, description)``.
-    """
-    text = remainder.strip()
-    if len(text) == 0:
-        rtnval = (False, "")
-        return rtnval
-
-    bracket_open = text.rfind("[")
-    bracket_close = text.rfind("]")
-
-    description_text = text
-    state_text = ""
-    if bracket_open != -1 and bracket_close > bracket_open:
-        description_text = text[:bracket_open].strip()
-        state_text = text[bracket_open + 1:bracket_close].strip()
-
-    if len(state_text) == 0:
-        # No bracketed state token; fall back to scanning trailing tokens.
-        token_parts = text.rsplit(None, 1)
-        if len(token_parts) == 2:
-            tail = token_parts[1].strip().lower()
-            if tail in ("enabled", "disabled"):
-                description_text = token_parts[0].strip()
-                state_text = tail
-
-    enabled_flag = state_text.strip().lower() == "enabled"
-    rtnval = (enabled_flag, description_text)
-    return rtnval
-
-
-# ----------------------------------------------------------------------
 # Module-level helpers — pam-configs profile-file parser
 # ----------------------------------------------------------------------
 
@@ -1215,6 +1260,31 @@ def _parse_pam_config_profile(*, text: str) -> dict:
     flush()
     if module_path is not None:
         rtnval["ModulePath"] = module_path
+    return rtnval
+
+
+def _profile_body_modules(*, parsed_keys: dict, body_key: str) -> set:
+    """
+        Collect the PAM module basenames one profile body names, from
+        ``<body_key>`` and ``<body_key>-Initial`` together.
+
+        :param parsed_keys: The profile, as parsed by
+                            :func:`_parse_pam_config_profile`.
+        :param body_key: ``Auth``, ``Account``, ``Session`` or
+                         ``Password``.
+
+        :returns: The module basenames (empty when the profile has no
+                  such body).
+    """
+    rtnval: set = set()
+    for key in (body_key, "{}-Initial".format(body_key)):
+        body = parsed_keys.get(key)
+        if body is None:
+            continue
+        for line in body.splitlines():
+            module = _extract_module_path(text=line)
+            if module is not None:
+                rtnval.add(os.path.basename(module))
     return rtnval
 
 

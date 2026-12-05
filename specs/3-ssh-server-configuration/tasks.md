@@ -141,7 +141,7 @@ items (`[ ]`) identify remaining work.
 - [x] 48. `test_remove_authorized_key_finds_by_fingerprint`
 - [x] 49. `test_remove_authorized_key_skipped_when_fingerprint_absent`
 - [x] 50. `test_writes_pass_elevated_true`
-- [x] 51. `test_reads_never_elevate`
+- [x] 51. `test_read_verbs_never_elevate`
 - [x] 52. `test_failed_command_returns_failed`
 - [x] 53. `test_parser_handles_match_block_followed_by_eof`
 

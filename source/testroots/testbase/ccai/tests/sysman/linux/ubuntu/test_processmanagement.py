@@ -491,9 +491,9 @@ def test_failed_command_returns_failed_or_raises_on_read():
 # ----------------------------------------------------------------------
 
 
-def test_reads_never_elevate():
+def test_read_verbs_never_elevate():
     """
-        Even when ``config.elevated=True``, every read passes
+        Even when ``config.elevated=True``, every read verb passes
         ``elevated=False`` to the runner.
     """
     runner = _MockCommandRunner()
@@ -521,4 +521,48 @@ def test_reads_never_elevate():
             elevated_calls.append(record)
 
     testbase.assert_equal(len(elevated_calls), 0)
+    return
+
+
+# ----------------------------------------------------------------------
+# Regression: wait_for_process and processes of other users (MYT-625)
+# ----------------------------------------------------------------------
+
+
+def test_wait_for_process_keeps_waiting_when_kill_probe_is_denied():
+    """
+        ``kill -0`` fails with "Operation not permitted" for a live
+        process of another user.  That is not "exited": the wait runs
+        into its timeout instead of returning at once.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("kill", "-0", "4242")] = _fail(
+        exit_code=1, stderr="kill: (4242): Operation not permitted",
+    )
+    manager = UbuntuProcessManager(
+        runner=runner, config=UbuntuProcessManagerConfig(),
+    )
+
+    result = manager.wait_for_process(pid=4242, timeout_seconds=0)
+
+    testbase.assert_equal(result.timed_out, True)
+    return
+
+
+def test_wait_for_process_returns_when_the_process_is_gone():
+    """
+        "No such process" ends the wait without a timeout.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("kill", "-0", "4242")] = _fail(
+        exit_code=1, stderr="kill: (4242): No such process",
+    )
+    manager = UbuntuProcessManager(
+        runner=runner, config=UbuntuProcessManagerConfig(),
+    )
+
+    result = manager.wait_for_process(pid=4242, timeout_seconds=5)
+
+    testbase.assert_equal(result.timed_out, False)
+    testbase.assert_equal(len(runner.calls), 1)
     return

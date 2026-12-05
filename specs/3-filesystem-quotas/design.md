@@ -77,7 +77,7 @@ OS contract:
 │    get_user_quota (quota -u)                                │
 │    get_group_quota (quota -g)                               │
 │    list_quotas (repquota -ug)                               │
-│    get_quota_status (quotaon -p + findmnt fstype)           │
+│    get_quota_status (quotaon -pug + findmnt fstype)         │
 └────────────────────────┬────────────────────────────────────┘
                          │ delegates to
                          ▼
@@ -284,8 +284,12 @@ Identical to `set_user_quota` but with `-g` and the group name.
 
 ### `get_quota_status(mountpoint)`
 
-1. Dispatch `["quotaon", "-p", mountpoint]` without elevation.
-2. If exit non-zero → raise `UbuntuQuotaQueryError`.
+1. Dispatch `["quotaon", "-pug", mountpoint]` without elevation
+   (with the write's elevation when it is the probe of
+   `enable_quotas` / `disable_quotas`).
+2. Decide from the printed lines, not the exit status (quotaon
+   exits non-zero when quotas are on).  If no user / group state
+   line is printed → raise `UbuntuQuotaQueryError`.
 3. Parse lines of the form
    `group quota on /mnt (/dev/sda1) is on/off` into the two
    booleans.
@@ -359,7 +363,7 @@ Parse rules:
   block-grace, then inode used / soft / hard, then optional
   inode-grace.
 
-### `quotaon -p <mountpoint>` parser
+### `quotaon -pug <mountpoint>` parser
 
 Sample output:
 
@@ -433,9 +437,10 @@ probe.
    without dispatching the underlying command.
 3. **Idempotent set.** Setting limits that already match the
    current record is a `SKIPPED` no-op.
-4. **No elevation on reads.** Every read verb passes
+4. **No elevation on read verbs.** Every read verb passes
    `elevated=False` to the runner regardless of
-   `config.elevated`.
+   `config.elevated`.  The state probe of a write verb runs with
+   the write's elevation.
 5. **Dry-run never dispatches.** Every write verb's dry-run
    path returns `DRY_RUN` with no runner call.
 6. **Two-call enable.** Successful `enable_quotas` always
@@ -481,7 +486,7 @@ on the `UbuntuQuotaActionResult`.
 - One idempotency test per write verb (seed the probe with the
   matching state; assert `SKIPPED` and no mutation call).
 - One dry-run test per write verb (assert no runner call).
-- One parser test per `quota`, `repquota`, `quotaon -p` output.
+- One parser test per `quota`, `repquota`, `quotaon -pug` output.
 - One unknown-principal test for `get_user_quota` /
   `get_group_quota` (assert `None`).
 - One elevation-on-writes test (assert

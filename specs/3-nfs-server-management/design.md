@@ -129,8 +129,9 @@ class UbuntuNfsQueryError(Exception):
 | `get_export_status` | `exportfs -v` parse for the path |
 | `set_export_options` | `cat` + parse + render-with-new-options + `tee` + `exportfs -ra` |
 
-Reads (`cat /etc/exports`, `exportfs -v`) never elevate.  Writes
-(`tee /etc/exports`, `exportfs -ra`) elevate per `config.elevated`.
+Read verbs (`cat /etc/exports`, `exportfs -v`) never elevate.  Writes
+(`tee /etc/exports`, `exportfs -ra`) elevate per `config.elevated`, and
+so does the `cat /etc/exports` a write verb rewrites from.
 
 ---
 
@@ -210,7 +211,8 @@ class UbuntuNfsManagerConfig(FeatureConfig):
 
 ```
 1. Build the canonical write argv: ["tee", config.exports_file].
-2. Read the current file via ``cat`` (no elevation).  None if missing.
+2. Read the current file via ``cat`` (with the write's elevation).
+   None if missing; any other read failure → FAILED, nothing written.
 3. Parse the existing file into list[UbuntuNfsExportInfo].
 4. If an existing export at spec.path has identical clients → SKIPPED.
 5. Render a new content string with the spec's line upserted (replace
@@ -327,9 +329,9 @@ idempotency decisions inside the write paths — run freely.
    fails after a successful `tee`, the verb returns FAILED and the
    reload's `command` / `exit_code` / `stderr` is on the returned
    result.
-4. **Read isolation.** Read verbs never pass `elevated=True`; the
-   `cat` / `exportfs -v` calls used inside write paths to drive
-   idempotency also do not elevate.
+4. **Read isolation.** Read verbs never pass `elevated=True`.  The
+   `cat` a write path uses to drive idempotency feeds the write and
+   runs with the write's elevation.
 5. **Service delegation.** This module never invokes `systemctl`.
    Daemon restart is the responsibility of `3-service-management`.
 
@@ -392,8 +394,8 @@ result = manager.add_export(spec=spec)
 
 The manager dispatches the following sequence:
 
-1. `["cat", "/etc/exports"]` (`elevated=False`) — read the current
-   file.  The captured stdout becomes the parsed export table
+1. `["cat", "/etc/exports"]` (`elevated=True`, the write's
+   elevation) — read the current file.  The captured stdout becomes the parsed export table
    baseline.
 2. `["tee", "/etc/exports"]` (`elevated=True`, `stdin=<rendered
    content>`) — atomically rewrite the file with the new line

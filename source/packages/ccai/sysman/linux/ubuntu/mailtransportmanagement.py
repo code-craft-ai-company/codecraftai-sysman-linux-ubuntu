@@ -73,8 +73,10 @@
     Elevation policy:
         Write verbs (``set_mta_config``, ``add_alias``,
         ``remove_alias``, ``test_mail_delivery``, ``flush_queue``)
-        honour ``config.elevated``.  Reads (``get_mta_config``,
-        ``list_aliases``, ``get_queue_status``) never elevate.
+        honour ``config.elevated``.  Read verbs (``get_mta_config``,
+        ``list_aliases``, ``get_queue_status``) never elevate.  The
+        ``cat`` of the aliases file a write verb rewrites from feeds
+        the write and runs with its elevation.
 """
 
 import os
@@ -88,6 +90,12 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.linux.ubuntu.writesafety import (
+    find_config_token_problem,
+    find_config_value_problem,
+    read_for_write,
 )
 
 
@@ -548,7 +556,33 @@ class UbuntuMailTransportManager(BaseFeatureManager):
         path = self._typed_config().aliases_file
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        problem = _find_alias_problem(local=local, remote=remote)
+        if problem is not None:
+            rejected = self._build_result(
+                status=UbuntuMtaActionStatus.FAILED,
+                detail="add_alias:{}".format(local),
+                command=write_command,
+                local=local,
+                setting=None,
+                message_text=problem,
+            )
+            return rejected
+
+        # The whole file is written back, so a read that failed for
+        # any reason other than a missing file stops the verb.
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, path],
+                detail="add_alias:{}".format(local),
+                local=local,
+                setting=None,
+            )
+            return failed
         existing_content = "" if existing is None else existing
         existing_aliases = _parse_aliases_file(content=existing_content)
 
@@ -630,7 +664,19 @@ class UbuntuMailTransportManager(BaseFeatureManager):
         path = self._typed_config().aliases_file
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = read_for_write(
+            runner=self._runner, path=path,
+            elevated=self._config.elevated,
+        )
+        if read_failure is not None:
+            failed = self._wrap_runner_result(
+                run_result=read_failure,
+                command=[_CAT, path],
+                detail="remove_alias:{}".format(local),
+                local=local,
+                setting=None,
+            )
+            return failed
         if existing is None:
             skipped = self._build_result(
                 status=UbuntuMtaActionStatus.SKIPPED,
@@ -1119,6 +1165,52 @@ def _parse_aliases_file(*, content: str) -> list:
     return rtnval
 
 
+def _find_alias_problem(*, local: str, remote: str) -> Optional[str]:
+    """
+        Check an alias before it is rendered as one ``local: remote``
+        line.  A line break in either part would add entries of its
+        own to the aliases file.
+
+        :param local: Local alias name.
+        :param remote: Remote target list.
+
+        :returns: ``None`` when valid; an error-message string when
+                  not.
+    """
+    if not isinstance(local, str) or len(local) == 0:
+        rtnval: Optional[str] = "alias name is required"
+        return rtnval
+    if local.startswith("#"):
+        rtnval = "alias name must not start with '#'"
+        return rtnval
+    problem = find_config_token_problem(
+        field="alias name", value=local, forbidden=":",
+    )
+    if problem is not None:
+        rtnval = problem
+        return rtnval
+
+    if not isinstance(remote, str) or len(remote.strip()) == 0:
+        rtnval = "alias target is required"
+        return rtnval
+    rtnval = find_config_value_problem(field="alias target", value=remote)
+    return rtnval
+
+
+def _is_alias_continuation(*, raw: str) -> bool:
+    """
+        Tell whether a non-blank, non-comment line of the aliases file
+        continues the logical entry above it: per aliases(5) a line
+        that starts with whitespace does.
+
+        :param raw: The raw line.
+
+        :returns: True for a continuation line.
+    """
+    rtnval = raw[:1] in (" ", "\t")
+    return rtnval
+
+
 def _upsert_alias(
     *,
     content: str,
@@ -1129,7 +1221,8 @@ def _upsert_alias(
         Return content with ``local: remote`` upserted.
 
         Existing entries whose left-hand side matches ``local`` are
-        replaced in place; otherwise a new line is appended.
+        replaced in place, together with their continuation lines;
+        otherwise a new line is appended.
 
         :param content: Existing file content.
         :param local: Local alias name.
@@ -1139,11 +1232,18 @@ def _upsert_alias(
     """
     new_lines: list = []
     replaced = False
+    dropping_continuations = False
     for raw in content.splitlines():
         stripped = raw.strip()
         if len(stripped) == 0 or stripped.startswith("#"):
             new_lines.append(raw)
             continue
+        if _is_alias_continuation(raw=raw):
+            if dropping_continuations:
+                continue
+            new_lines.append(raw)
+            continue
+        dropping_continuations = False
         if ":" not in raw:
             new_lines.append(raw)
             continue
@@ -1152,6 +1252,7 @@ def _upsert_alias(
         if existing_local == local:
             new_lines.append("{}: {}".format(local, remote))
             replaced = True
+            dropping_continuations = True
             continue
         new_lines.append(raw)
 
@@ -1171,7 +1272,7 @@ def _remove_alias(
 ) -> str:
     """
         Return content with every entry whose left-hand side matches
-        ``local`` stripped.
+        ``local`` stripped, together with its continuation lines.
 
         :param content: Existing file content.
         :param local: Local alias name to remove.
@@ -1179,17 +1280,25 @@ def _remove_alias(
         :returns: The updated content.
     """
     new_lines: list = []
+    dropping_continuations = False
     for raw in content.splitlines():
         stripped = raw.strip()
         if len(stripped) == 0 or stripped.startswith("#"):
             new_lines.append(raw)
             continue
+        if _is_alias_continuation(raw=raw):
+            if dropping_continuations:
+                continue
+            new_lines.append(raw)
+            continue
+        dropping_continuations = False
         if ":" not in raw:
             new_lines.append(raw)
             continue
         before, _ = raw.split(":", 1)
         existing_local = before.strip()
         if existing_local == local:
+            dropping_continuations = True
             continue
         new_lines.append(raw)
 
