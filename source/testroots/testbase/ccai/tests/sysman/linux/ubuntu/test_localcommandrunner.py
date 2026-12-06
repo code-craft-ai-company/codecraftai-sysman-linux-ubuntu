@@ -7,14 +7,31 @@
     aspect ordering), :func:`unittest.mock.patch` is used instead.
 """
 
+import json
+import logging
 import os
+import shutil
 import subprocess
+import sys
+import tempfile
+import threading
+import time
 
 from unittest import mock
 
 from ccai import testbase
 
+from ccai.interfaces.icommandrunner import (
+    RunnerCapabilities,
+    SecretArg,
+    runner_capabilities,
+)
+
 from ccai.sysman.linux.ubuntu.runners.aspects.base import IUbuntuExecutionAspect
+from ccai.sysman.linux.ubuntu.runners.aspects.persistence import (
+    UbuntuPersistenceAspect,
+    UbuntuPersistenceAspectConfig,
+)
 from ccai.sysman.linux.ubuntu.runners.local import (
     UbuntuLocalCommandRunner,
     UbuntuLocalRunnerConfig,
@@ -329,4 +346,463 @@ def test_aspect_invocation_order():
     ]
     testbase.assert_equal(events, expected)
     testbase.assert_true(isinstance(aspect_a, IUbuntuExecutionAspect))
+    return
+
+
+# --------------------------------------------------------------------
+# foundations 1.4.0 runner capabilities
+# --------------------------------------------------------------------
+
+_SECRET_VALUE = "s3cr3t-ubuntu-arg-value"
+_STDIN_SECRET = "s3cr3t-ubuntu-stdin-payload"
+
+
+class _ListSink:
+    """
+        In-memory replacement for a JSON-line file sink.
+    """
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        return
+
+    def write(self, line: str) -> None:
+        self.lines.append(line)
+        return
+
+
+class _FailingSink:
+    """
+        A sink whose writes fail, so the persistence aspect logs.
+    """
+
+    def write(self, line: str) -> None:
+        raise OSError("sink is full")
+
+
+class _LogCollector(logging.Handler):
+    """
+        Logging handler that keeps every formatted record.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.lines: list[str] = []
+        return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(self.format(record))
+        return
+
+
+class _ContextRecorder:
+    """
+        Aspect that keeps the repr of every context and result it sees.
+    """
+
+    enabled = True
+
+    def __init__(self) -> None:
+        self.seen: list[str] = []
+        return
+
+    def before_execute(self, context: UbuntuExecutionContext) -> None:
+        self.seen.append(repr(context))
+        return
+
+    def after_execute(
+        self,
+        context: UbuntuExecutionContext,
+        result: UbuntuRunResult,
+    ) -> UbuntuRunResult:
+        self.seen.append(repr(context))
+        self.seen.append(repr(result))
+        return result
+
+
+def _python_argv(code: str) -> list[str]:
+    """
+        Argv that runs ``code`` with the current interpreter, so the
+        test runs the same way on Linux, macOS and Windows.
+    """
+    rtnval = [sys.executable, "-B", "-c", code]
+    return rtnval
+
+
+def _collect_logs() -> _LogCollector:
+    """
+        Attach a DEBUG collector to the root logger.
+    """
+    collector = _LogCollector()
+    root = logging.getLogger()
+    root.addHandler(collector)
+    collector.previous_level = root.level
+    root.setLevel(logging.DEBUG)
+    return collector
+
+
+def _release_logs(collector: _LogCollector) -> None:
+    """
+        Detach a collector attached by :func:`_collect_logs`.
+    """
+    root = logging.getLogger()
+    root.removeHandler(collector)
+    root.setLevel(collector.previous_level)
+    return
+
+
+def test_capabilities_declares_every_flag():
+    """
+        The local runner declares all four foundations capabilities.
+    """
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    declared = runner_capabilities(runner)
+    testbase.assert_true(isinstance(runner.capabilities, RunnerCapabilities))
+    testbase.assert_true(declared.private_stdin)
+    testbase.assert_true(declared.binary_stdin)
+    testbase.assert_true(declared.streaming_output)
+    testbase.assert_true(declared.secret_args)
+    return
+
+
+def test_text_path_call_is_unchanged():
+    """
+        With ``str`` stdin and no new keywords, ``subprocess.run`` gets
+        the same text-mode call as before and ``stdout_bytes`` stays
+        ``None``.
+    """
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    completed = subprocess.CompletedProcess(
+        args=["cat"], returncode=0, stdout="payload", stderr="",
+    )
+    with mock.patch("subprocess.run", return_value=completed) as run_mock:
+        result = runner.run(["cat"], stdin="payload")
+    testbase.assert_equal(run_mock.call_args.kwargs["text"], True)
+    testbase.assert_equal(run_mock.call_args.kwargs["input"], "payload")
+    testbase.assert_equal(result.stdout, "payload")
+    testbase.assert_equal(result.stdout_bytes, None)
+    return
+
+
+def test_bytes_stdin_round_trips_through_a_real_process():
+    """
+        Every byte value sent as ``bytes`` stdin comes back unchanged in
+        ``stdout_bytes`` when ``capture_bytes=True``.
+    """
+    payload = bytes(range(256)) * 4
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    result = runner.run(
+        _python_argv("import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"),
+        stdin=payload,
+        capture_bytes=True,
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout_bytes, payload)
+    testbase.assert_true(isinstance(result.stdout, str))
+    return
+
+
+def test_bytes_stdin_reaches_the_process_without_capture_bytes():
+    """
+        ``bytes`` stdin works without ``capture_bytes``; ``stdout`` holds
+        the decoded text and ``stdout_bytes`` stays ``None``.
+    """
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    result = runner.run(
+        _python_argv("import sys; print(len(sys.stdin.buffer.read()))"),
+        stdin=b"\x00\xff\x10abc",
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout.strip(), "6")
+    testbase.assert_equal(result.stdout_bytes, None)
+    return
+
+
+def test_capture_bytes_keeps_text_stdout_decoded():
+    """
+        With ``capture_bytes=True`` and ``str`` stdin, ``stdout`` is the
+        text a text-mode run gives (``\\r\\n`` turned into ``\\n``) and
+        ``stdout_bytes`` is the raw output.
+    """
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    code = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read() + b'\\r\\nend')"
+    result = runner.run(_python_argv(code), stdin="line", capture_bytes=True)
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout, "line\nend")
+    testbase.assert_equal(result.stdout_bytes, b"line\r\nend")
+    return
+
+
+def test_capture_bytes_tolerates_undecodable_output():
+    """
+        Output that is not text does not raise under ``capture_bytes``.
+    """
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    result = runner.run(
+        _python_argv("import sys; sys.stdout.buffer.write(b'\\xff\\xfe\\x80')"),
+        capture_bytes=True,
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout_bytes, b"\xff\xfe\x80")
+    return
+
+
+def test_capture_bytes_in_dry_run_is_empty():
+    """
+        A dry run with ``capture_bytes=True`` gives empty raw output.
+    """
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig(dry_run=True))
+    result = runner.run(["cat"], stdin=b"\x00", capture_bytes=True)
+    testbase.assert_true(result.dry_run)
+    testbase.assert_equal(result.stdout_bytes, b"")
+    return
+
+
+def test_stream_output_delivers_chunks_before_completion():
+    """
+        With ``stream_output=True`` the first chunk reaches ``on_output``
+        while the command is still running: the child waits for a file
+        that only the callback creates, so it can print ``done`` only if
+        the chunk arrived before it finished.
+    """
+    work_dir = tempfile.mkdtemp(prefix="ubuntu-stream-")
+    try:
+        flag_path = os.path.join(work_dir, "seen")
+        code = (
+            "import os, sys, time\n"
+            "print('ready', flush=True)\n"
+            "deadline = time.monotonic() + 20\n"
+            "while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "print('done' if os.path.exists(sys.argv[1]) else 'late', flush=True)\n"
+        )
+        chunks: list = []
+
+        def on_output(text: str) -> None:
+            chunks.append(text)
+            if "ready" in "".join(chunks) and not os.path.exists(flag_path):
+                with open(flag_path, "w") as flag_file:
+                    flag_file.write("1")
+            return
+
+        runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+        result = runner.run(
+            _python_argv(code) + [flag_path],
+            on_output=on_output,
+            stream_output=True,
+            timeout=60.0,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_true("done" in result.stdout)
+    testbase.assert_equal("".join(chunks), result.stdout)
+    testbase.assert_equal(result.stdout, "ready\ndone\n")
+    return
+
+
+def test_stream_output_streams_stderr_and_keeps_full_result():
+    """
+        ``on_error`` gets the stderr chunks, the result holds the full
+        stdout and stderr, and stdin still reaches the process.
+    """
+    out_chunks: list = []
+    err_chunks: list = []
+    code = (
+        "import sys\n"
+        "data = sys.stdin.read()\n"
+        "sys.stderr.write('warn-' + str(len(data)))\n"
+        "sys.stdout.write(data[:5])\n"
+    )
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    result = runner.run(
+        _python_argv(code),
+        stdin="abcde" * 200000,
+        on_output=out_chunks.append,
+        on_error=err_chunks.append,
+        stream_output=True,
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout, "abcde")
+    testbase.assert_equal(result.stderr, "warn-1000000")
+    testbase.assert_equal("".join(out_chunks), "abcde")
+    testbase.assert_equal("".join(err_chunks), "warn-1000000")
+    testbase.assert_equal(result.stdout_bytes, None)
+    return
+
+
+def test_stream_output_with_capture_bytes_fills_stdout_bytes():
+    """
+        ``stream_output`` and ``capture_bytes`` together give the raw
+        output in ``stdout_bytes``.
+    """
+    payload = bytes(range(256))
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    result = runner.run(
+        _python_argv("import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"),
+        stdin=payload,
+        capture_bytes=True,
+        stream_output=True,
+        on_output=lambda text: None,
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout_bytes, payload)
+    return
+
+
+def test_stream_output_timeout_stops_the_command_and_joins_threads():
+    """
+        A streaming run that passes its timeout is killed, reports
+        ``timed_out=True`` with the output captured so far, and leaves
+        no pipe thread running.
+    """
+    chunks: list = []
+    code = "import time; print('started', flush=True); time.sleep(30)"
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    started = time.monotonic()
+    result = runner.run(
+        _python_argv(code),
+        on_output=chunks.append,
+        stream_output=True,
+        timeout=1.0,
+    )
+    elapsed = time.monotonic() - started
+
+    testbase.assert_true(result.timed_out)
+    testbase.assert_equal(result.exit_code, -1)
+    testbase.assert_true("started" in result.stdout)
+    testbase.assert_true("started" in "".join(chunks))
+    testbase.assert_lessthan(elapsed, 15.0)
+    leftover = [t for t in threading.enumerate() if t.name.startswith("ubuntu-local-runner-")]
+    testbase.assert_equal(leftover, [])
+    testbase.assert_equal(runner.get_metrics().timeout_count, 1)
+    return
+
+
+def test_stream_output_callback_error_is_raised():
+    """
+        An exception raised by a streaming callback is raised again by
+        ``run`` once the command has finished.
+    """
+    def on_output(text: str) -> None:
+        raise ValueError("callback failed")
+
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    raised = False
+    try:
+        runner.run(
+            _python_argv("print('x' * 200000)"),
+            on_output=on_output,
+            stream_output=True,
+            timeout=60.0,
+        )
+    except ValueError:
+        raised = True
+    testbase.assert_true(raised)
+    return
+
+
+def test_stream_output_missing_executable_returns_127():
+    """
+        A missing executable gives the same exit-code-127 result when
+        streaming.
+    """
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    result = runner.run(["/no/such/binary/zzz"], stream_output=True)
+    testbase.assert_equal(result.exit_code, 127)
+    testbase.assert_false(result.success)
+    return
+
+
+def test_stdin_never_appears_in_argv_records_logs_or_results():
+    """
+        ``private_stdin``: the stdin payload reaches the process but is
+        absent from the argv, the persistence record, the log records,
+        the aspect contexts and the result.
+    """
+    sink = _ListSink()
+    recorder = _ContextRecorder()
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    runner.add_aspect(UbuntuPersistenceAspect(UbuntuPersistenceAspectConfig(sink=sink)))
+    runner.add_aspect(UbuntuPersistenceAspect(UbuntuPersistenceAspectConfig(sink=_FailingSink())))
+    runner.add_aspect(recorder)
+
+    code = "import sys; print(len(sys.stdin.read()))"
+    collector = _collect_logs()
+    try:
+        results = [
+            runner.run(_python_argv(code), stdin=_STDIN_SECRET),
+            runner.run(_python_argv(code), stdin=_STDIN_SECRET.encode(), capture_bytes=True),
+            runner.run(_python_argv(code), stdin=_STDIN_SECRET, stream_output=True),
+        ]
+    finally:
+        _release_logs(collector)
+
+    for result in results:
+        testbase.assert_equal(result.exit_code, 0)
+        testbase.assert_equal(result.stdout.strip(), str(len(_STDIN_SECRET)))
+        testbase.assert_false(_STDIN_SECRET in repr(result))
+        testbase.assert_false(_STDIN_SECRET in " ".join(result.command))
+
+    testbase.assert_equal(len(sink.lines), 3)
+    testbase.assert_true(len(collector.lines) > 0)
+    for line in sink.lines + collector.lines + recorder.seen:
+        testbase.assert_false(_STDIN_SECRET in line)
+    testbase.assert_false(_STDIN_SECRET in repr(runner.get_metrics()))
+    return
+
+
+def test_secret_arg_reaches_the_process_and_is_redacted_everywhere():
+    """
+        ``secret_args``: the process receives the real value, while the
+        persistence record, the log records, the aspect contexts and
+        the result repr show only the placeholder.  ``command`` keeps
+        the :class:`SecretArg` element.
+    """
+    sink = _ListSink()
+    recorder = _ContextRecorder()
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    runner.add_aspect(UbuntuPersistenceAspect(UbuntuPersistenceAspectConfig(sink=sink)))
+    runner.add_aspect(UbuntuPersistenceAspect(UbuntuPersistenceAspectConfig(sink=_FailingSink())))
+    runner.add_aspect(recorder)
+
+    code = "import sys; print(len(sys.argv[1]))"
+    collector = _collect_logs()
+    try:
+        plain = runner.run(_python_argv(code) + [SecretArg(_SECRET_VALUE)])
+        streamed = runner.run(
+            _python_argv(code) + [SecretArg(_SECRET_VALUE)],
+            stream_output=True,
+        )
+    finally:
+        _release_logs(collector)
+
+    for result in (plain, streamed):
+        testbase.assert_equal(result.exit_code, 0)
+        testbase.assert_equal(result.stdout.strip(), str(len(_SECRET_VALUE)))
+        testbase.assert_true(isinstance(result.command[-1], SecretArg))
+        testbase.assert_false(_SECRET_VALUE in repr(result))
+
+    testbase.assert_equal(len(sink.lines), 2)
+    for line in sink.lines:
+        record = json.loads(line)
+        testbase.assert_equal(record["command"][-1], "***")
+    for line in sink.lines + collector.lines + recorder.seen:
+        testbase.assert_false(_SECRET_VALUE in line)
+    return
+
+
+def test_secret_arg_is_masked_in_missing_executable_message():
+    """
+        The exit-code-127 message for a missing executable does not
+        show a :class:`SecretArg` value.
+    """
+    secret_path = "/no/such/" + _SECRET_VALUE
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig())
+    for stream_output in (False, True):
+        result = runner.run([SecretArg(secret_path)], stream_output=stream_output)
+        testbase.assert_equal(result.exit_code, 127)
+        testbase.assert_false(_SECRET_VALUE in result.stderr)
+        testbase.assert_false(_SECRET_VALUE in repr(result))
     return

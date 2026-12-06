@@ -204,6 +204,14 @@ class RunResult:
 The local runner uses `shell=False` in every case.  Shell semantics are reachable only
 through `run_script`, which explicitly writes the script and invokes `/bin/bash`.
 
+`UbuntuLocalCommandRunner` declares the foundations 1.4.0 `RunnerCapabilities`
+`private_stdin`, `binary_stdin`, `streaming_output` and `secret_args`. `stdin` (`str` or
+`bytes`) goes to the child through a pipe only. `capture_bytes=True` adds the raw output
+as `stdout_bytes`; `stream_output=True` switches to `Popen` with reader threads that hand
+chunks to `on_output` / `on_error` while the command runs (Linux, macOS and Windows alike).
+Records and error messages show argv through `redact_argv`; `RunResult.command` keeps the
+`SecretArg` elements, whose repr is masked. The SSH runner skeleton declares nothing.
+
 ### SSH Execution
 
 | Situation | Behaviour of `UbuntuSSHCommandRunner` |
