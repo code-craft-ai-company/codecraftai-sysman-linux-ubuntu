@@ -3,6 +3,10 @@
     JSON-line sink.  The sink is any object exposing a ``write(line)``
     method; the canonical implementation is a file opened in append
     mode, but tests can supply an in-memory list adapter.
+
+    A record never holds the command's stdin, and every
+    :class:`ccai.interfaces.icommandrunner.SecretArg` element of the
+    command is replaced by a placeholder.
 """
 
 import json
@@ -12,6 +16,8 @@ import uuid
 
 from dataclasses import dataclass
 from typing import Any, Optional
+
+from ccai.interfaces.icommandrunner import redact_argv
 
 from ccai.sysman.linux.ubuntu.runners.models import (
     UbuntuExecutionContext,
@@ -123,7 +129,9 @@ class UbuntuPersistenceAspect:
 
         record = {
             "entry_id": entry_id,
-            "command": list(result.command),
+            # json.dumps writes a SecretArg (a str subclass) as its
+            # value, so the argv is redacted before it is recorded.
+            "command": redact_argv(result.command),
             "cwd": context.cwd,
             "env": logged_env,
             "transport": context.transport,

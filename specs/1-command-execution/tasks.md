@@ -158,3 +158,15 @@ landed as the foundation for the executor work above.
 
 - [x] R9. Tests in `test_aspects.py` covering construction and one or two
   behaviour checks for each of persistence, retry, and timeout aspects.
+
+- [x] R10. foundations 1.4.0 runner capabilities (W11). `UbuntuLocalCommandRunner.capabilities`
+  declares `private_stdin`, `binary_stdin`, `streaming_output` and `secret_args`:
+  `stdin` may be `bytes`; `capture_bytes=True` fills `UbuntuRunResult.stdout_bytes`
+  (`stdout` stays decoded text, locale encoding, universal newlines, undecodable bytes
+  replaced); `stream_output=True` runs `subprocess.Popen` with one thread per pipe and
+  calls `on_output` / `on_error` per chunk, with the timeout still enforced; the
+  persistence aspect records `redact_argv(command)` and the missing-executable message
+  masks `SecretArg` values. `UbuntuRunResult.command` keeps `SecretArg` elements (masked
+  repr). Both new keywords are keyword-only and default to False; the text path is
+  unchanged. `UbuntuSshCommandRunner` is still a skeleton and declares nothing.
+  Tests: `test_localcommandrunner.py` (capabilities section) and `test_sshcommandrunner.py`.

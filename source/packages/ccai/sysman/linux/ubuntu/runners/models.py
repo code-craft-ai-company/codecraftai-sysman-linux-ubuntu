@@ -67,6 +67,15 @@ class UbuntuRunResult:
         :param retry_count: Number of retry attempts made.
         :param transport: Identifier of the transport: ``"local"`` or
                           ``"ssh"``.
+        :param stdout_bytes: The raw standard output.  Set only when the
+                             runner declares ``binary_stdin`` and was
+                             called with ``capture_bytes=True``;
+                             otherwise ``None``.
+
+        ``command`` keeps any :class:`ccai.interfaces.icommandrunner.SecretArg`
+        elements as they were passed (their ``repr`` is masked).  Code
+        that writes ``command`` to a log line or record must pass it
+        through :func:`ccai.interfaces.icommandrunner.redact_argv` first.
     """
 
     exit_code: Optional[int]
@@ -78,6 +87,7 @@ class UbuntuRunResult:
     duration_ms: Optional[float] = None
     retry_count: int = 0
     transport: str = "local"
+    stdout_bytes: Optional[bytes] = None
 
     @property
     def success(self) -> bool:
