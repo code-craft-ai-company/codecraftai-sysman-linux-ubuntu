@@ -18,7 +18,7 @@ provides the capability to *do it* reliably, dry-run-aware, auditable, and typed
 system interaction happens through `ICommandRunner`; no direct `subprocess` call lives in
 the executor module itself except for the one temp-file-backed script path which uses
 `tempfile.NamedTemporaryFile` for the file and still routes execution through the runner.
-Elevation on Ubuntu is implemented by the runner prepending `sudo -n` (with `-E` when the
+Elevation on Ubuntu is implemented by the runner prepending `sudo -n` (with `--preserve-env=<names>` when the
 caller supplies an explicit environment) — the executor itself only forwards the
 `elevated` boolean.
 
@@ -149,7 +149,7 @@ into the parent process.
    fresh copy) to the runner so that downstream aspects do not mutate the caller's
    dict.
 4. WHEN a call is elevated AND the runner is the local `UbuntuLocalCommandRunner` THE
-   SYSTEM SHALL rely on the runner to add `sudo -n -E ...` so that the merged env
+   SYSTEM SHALL rely on the runner to add `sudo -n --preserve-env=<names> ...` so that the merged env
    survives the `sudo` invocation.
 
 ---
@@ -206,7 +206,7 @@ the runner, so that the executor never re-interprets the caller's policy.
 3. WHEN dry-run mode is active THE SYSTEM SHALL reflect the requested value verbatim on
    `UbuntuCommandResult.elevated` even though the runner is not invoked.
 4. WHEN the caller sets `elevated=True` on Ubuntu and the runner is
-   `UbuntuLocalCommandRunner`, the runner SHALL prepend `["sudo", "-n"]` (and `-E` when
+   `UbuntuLocalCommandRunner`, the runner SHALL prepend `["sudo", "-n"]` (and `--preserve-env=<names>` when
    a merged env was supplied) so that a non-interactive sudo escalation occurs.
 
 ---
