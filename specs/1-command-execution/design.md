@@ -22,7 +22,7 @@ performed in the module is:
 
 Environment merging is performed in pure Python using `os.environ`.  Elevation on
 Ubuntu is delegated to the runner; `UbuntuLocalCommandRunner` prepends `sudo -n` (plus
-`-E` when an explicit env is supplied) when `elevated=True`.
+`--preserve-env=<names>` when an explicit env is supplied) when `elevated=True`.
 
 The feature works identically whether commands execute locally (via
 `UbuntuLocalCommandRunner`) or remotely over SSH (via `UbuntuSshCommandRunner`).  The
@@ -267,7 +267,7 @@ else:
 
 | Situation | Executor behaviour | Runner behaviour |
 |---|---|---|
-| `elevated=True` | Forward to runner unchanged | `UbuntuLocalCommandRunner` prepends `sudo -n` (plus `-E` when env is present); `UbuntuSSHCommandRunner` prepends `sudo -n ` to the joined command |
+| `elevated=True` | Forward to runner unchanged | `UbuntuLocalCommandRunner` prepends `sudo -n` (plus `--preserve-env=<names>` when env is present); `UbuntuSshCommandRunner` does the same on the remote command line |
 | `elevated=False` | Forward to runner unchanged | Runner calls `subprocess.run` (or ssh channel) with the argv as-is |
 | Running as root | `elevated` is still forwarded; the runner MAY short-circuit elevation when `os.geteuid() == 0` to avoid unnecessary `sudo` noise |
 

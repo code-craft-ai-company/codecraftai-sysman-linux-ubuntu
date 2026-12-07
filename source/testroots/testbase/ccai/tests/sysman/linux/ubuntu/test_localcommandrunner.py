@@ -21,6 +21,8 @@ from unittest import mock
 
 from ccai import testbase
 
+from ccai.errors.exceptions import SkipError
+
 from ccai.interfaces.icommandrunner import (
     RunnerCapabilities,
     SecretArg,
@@ -177,23 +179,24 @@ def test_run_with_elevated_prepends_sudo():
     return
 
 
-def test_run_with_elevated_and_env_appends_dash_e():
+def test_run_with_elevated_and_env_preserves_the_named_variables():
     """
         ``elevated=True`` together with an explicit env must prepend
-        ``sudo -n -E`` per the Ubuntu sysman contract.
+        ``sudo -n --preserve-env=<names>`` (D69: sudo-rs, Ubuntu's sudo
+        since 25.10, ignores ``-E``).
     """
     runner = UbuntuLocalCommandRunner(
         UbuntuLocalRunnerConfig(sudo_path="/usr/bin/sudo"),
     )
     completed = subprocess.CompletedProcess(
-        args=["/usr/bin/sudo", "-n", "-E", "ls"], returncode=0, stdout="", stderr="",
+        args=["/usr/bin/sudo", "-n", "--preserve-env=FOO,BAR_2", "ls"], returncode=0, stdout="", stderr="",
     )
     with mock.patch("subprocess.run", return_value=completed) as run_mock:
-        runner.run(["ls"], elevated=True, env={"FOO": "bar"})
+        runner.run(["ls"], elevated=True, env={"FOO": "bar", "BAR_2": "x"})
     actual_args = run_mock.call_args.args[0]
     testbase.assert_equal(actual_args[0], "/usr/bin/sudo")
     testbase.assert_equal(actual_args[1], "-n")
-    testbase.assert_equal(actual_args[2], "-E")
+    testbase.assert_equal(actual_args[2], "--preserve-env=FOO,BAR_2")
     testbase.assert_equal(actual_args[3], "ls")
     return
 
@@ -805,4 +808,23 @@ def test_secret_arg_is_masked_in_missing_executable_message():
         testbase.assert_equal(result.exit_code, 127)
         testbase.assert_false(_SECRET_VALUE in result.stderr)
         testbase.assert_false(_SECRET_VALUE in repr(result))
+    return
+
+
+def test_elevated_run_with_env_reaches_the_command_through_real_sudo():
+    """
+        D69: with a real sudo (sudo-rs on Ubuntu 25.10+, classic sudo
+        elsewhere) the variables given in ``env`` reach the elevated command.
+        Runs where sudo needs no password (the GitHub runners).
+    """
+    sudo_path = shutil.which("sudo")
+    if os.name != "posix" or sudo_path is None:
+        raise SkipError("The real sudo check needs a POSIX host with sudo.")
+    if subprocess.run([sudo_path, "-n", "true"], capture_output=True).returncode != 0:
+        raise SkipError("The real sudo check needs sudo without a password.")
+    runner = UbuntuLocalCommandRunner(UbuntuLocalRunnerConfig(sudo_path=sudo_path))
+    program = "import os; print(os.geteuid()); print(os.environ.get('CCAI_D69'))"
+    result = runner.run([sys.executable, "-c", program], elevated=True, env={"CCAI_D69": "kept"})
+    testbase.assert_equal(result.exit_code, 0, repr(result))
+    testbase.assert_equal(result.stdout.split(), ["0", "kept"], repr(result))
     return

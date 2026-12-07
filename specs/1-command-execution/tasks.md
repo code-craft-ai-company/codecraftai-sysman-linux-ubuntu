@@ -105,7 +105,7 @@ tracked under a separate "Runner Subpackage" section appended at the bottom.
   `UbuntuCommandResult` / `UbuntuSequenceResult` / `UbuntuCommandSpec` field shapes
   match the cross-OS contract at
   `codecraftai-sysman-common/specs/contracts/command-execution/contract.md` exactly,
-  including the Ubuntu-specific `sudo -n -E` elevation path.
+  including the Ubuntu-specific `sudo -n` elevation path (`-E` until D69, `--preserve-env=<names>` since).
 
 - [ ] 38. **Runner-coupling review**: confirm that `UbuntuLocalCommandRunner` and
   `UbuntuSSHCommandRunner` share a common elevation-prepending helper so that
@@ -128,7 +128,7 @@ landed as the foundation for the executor work above.
   callers.
 
 - [x] R3. Implement `UbuntuLocalCommandRunner` over `subprocess.run` with
-  elevation (`sudo -n`, plus `-E` when `env` is supplied), env merge with
+  elevation (`sudo -n`, plus `--preserve-env=<names>` when `env` is supplied; `-E` before D69), env merge with
   `os.environ`, stdin delivery via `input=`, timeout-to-`timed_out=True`
   mapping, on-output / on-error callbacks, and `capture_output=False` support.
 
@@ -188,3 +188,7 @@ landed as the foundation for the executor work above.
   (sudo-rs ignores `-E`). Transport failures are results with exit code -1 (`timed_out`
   for timeouts), metrics classified by `ccai.sysman.common.sshrunnersupport.classify_ssh_error`.
   Tests: `test_sshcommandrunner.py` (with `sshrunnertestserver.py`).
+
+- [x] D69. The local runner elevates with `sudo -n --preserve-env=<names>` when `env` is given, instead of
+  `sudo -n -E`: sudo-rs (Ubuntu's sudo since 25.10) ignores `-E` with a warning, so the variables were dropped.
+  Tests: `test_localcommandrunner.py` (argv check and a real-sudo check where sudo needs no password).

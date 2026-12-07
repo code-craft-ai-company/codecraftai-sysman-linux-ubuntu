@@ -4,7 +4,7 @@
     :class:`UbuntuLocalCommandRunner` implements
     :class:`ccai.interfaces.icommandrunner.ICommandRunner` using
     Python's :mod:`subprocess` module.  Elevation is provided by
-    prepending ``sudo -n`` (and ``-E`` when an explicit env is supplied)
+    prepending ``sudo -n`` (and ``--preserve-env=<names>`` when an explicit env is supplied)
     to the argv vector before dispatch, matching the Ubuntu sysman
     contract.
 
@@ -197,7 +197,7 @@ class UbuntuLocalCommandRunner:
 
             :param args: Argument vector for the command.
             :param elevated: When True, prepend ``sudo -n`` to the argv
-                             (and ``-E`` when ``env`` is supplied).
+                             (and ``--preserve-env=<names>`` when ``env`` is supplied).
             :param cwd: Working directory for the command.
             :param env: Environment overrides.  Behaviour controlled by
                         :attr:`UbuntuLocalRunnerConfig.merge_env_with_process`.
@@ -266,8 +266,11 @@ class UbuntuLocalCommandRunner:
         invocation_args = list(context.args)
         if context.elevated is True:
             sudo_prefix = [self._config.sudo_path, "-n"]
-            if context.env is not None:
-                sudo_prefix.append("-E")
+            if context.env is not None and len(context.env) > 0:
+                # sudo resets the environment; --preserve-env=<names> keeps the
+                # caller's variables.  sudo-rs (Ubuntu's sudo since 25.10)
+                # ignores -E, so -E is not used (D69).
+                sudo_prefix.append("--preserve-env={}".format(",".join(context.env.keys())))
             invocation_args = sudo_prefix + invocation_args
 
         invocation_env = self._compose_env(env=context.env)
