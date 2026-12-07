@@ -142,7 +142,8 @@ landed as the foundation for the executor work above.
 
 - [x] R6. Implement `UbuntuSshCommandRunner` skeleton: same public surface as
   the local runner, dry-run path, `NotImplementedError` for live SSH paths
-  (no transport dependency added to `pyproject.toml`).
+  (no transport dependency added to `pyproject.toml`).  Superseded by W12 P3:
+  the runner is SshAgent-backed.
 
 - [x] R7. Implement aspects: `UbuntuPersistenceAspect` (JSON-line sink),
   `UbuntuRetryAspect` (exit-code + regex-pattern decision plus
@@ -168,5 +169,22 @@ landed as the foundation for the executor work above.
   persistence aspect records `redact_argv(command)` and the missing-executable message
   masks `SecretArg` values. `UbuntuRunResult.command` keeps `SecretArg` elements (masked
   repr). Both new keywords are keyword-only and default to False; the text path is
-  unchanged. `UbuntuSshCommandRunner` is still a skeleton and declares nothing.
+  unchanged. `UbuntuSshCommandRunner` was then still a skeleton and declared nothing
+  (see W12 P3).
   Tests: `test_localcommandrunner.py` (capabilities section) and `test_sshcommandrunner.py`.
+
+- [x] W12 P3. SSH command runner (1.5.0, needs codecraftai-sysman-common 1.5.0 and
+  codecraftai-interop >= 1.9.0). `UbuntuSshCommandRunner` is no longer a skeleton: it
+  adapts interop's `SshAgent` (backend `"paramiko"` or `"native"`, config field `backend`),
+  built on the first non-dry-run `run` (construction never connects; missing `host` /
+  `username` -> `ConfigurationError` at run time). New config fields `credential`,
+  `credential_identifier`, `aspects`, `backend`, `known_hosts_path`, `verify_host_keys`
+  (default True). Declares `private_stdin`, `binary_stdin`, `secret_args` (not
+  `streaming_output`; `on_output` / `on_error` get the whole output once at the end);
+  `capture_bytes` gives raw stdout. Command line from `ccai.sysman.common.sshposixcommand`:
+  `SecretArg` values and stdin on the exec channel, `bytes` stdin as base64 decoded with
+  `base64 -d`, `< /dev/null` without stdin, env names must be shell variable names
+  (`SemanticError`), `elevated=True` -> `sudo -n` plus `--preserve-env=<names>` with env
+  (sudo-rs ignores `-E`). Transport failures are results with exit code -1 (`timed_out`
+  for timeouts), metrics classified by `ccai.sysman.common.sshrunnersupport.classify_ssh_error`.
+  Tests: `test_sshcommandrunner.py` (with `sshrunnertestserver.py`).

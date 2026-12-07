@@ -6,8 +6,9 @@ The command-execution feature provides the `codecraftai-sysman-linux-ubuntu` pac
 ability to dispatch OS-level commands, ordered sequences, and short inline shell scripts
 through an `ICommandRunner` abstraction.  This spec implements the command-execution
 contract defined at `codecraftai-sysman-common/specs/contracts/command-execution/contract.md`
-for Ubuntu using `subprocess.run` (wrapped by `UbuntuLocalCommandRunner`) and `paramiko`
-SSH (wrapped by `UbuntuSSHCommandRunner` in `codecraftai-protocol-ssh`).  It covers single
+for Ubuntu using `subprocess.run` (wrapped by `UbuntuLocalCommandRunner`) and SSH through
+codecraftai-interop's `SshAgent` (wrapped by `UbuntuSshCommandRunner` in
+`ccai.sysman.linux.ubuntu.runners.ssh`).  It covers single
 command execution, ordered command sequences with stop-on-failure policy, and temp-file
 backed script execution via `/bin/bash`.
 

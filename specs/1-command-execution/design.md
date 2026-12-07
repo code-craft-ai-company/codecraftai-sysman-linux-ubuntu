@@ -7,8 +7,8 @@ The command-execution feature is implemented as a single module,
 class.  This spec implements the command-execution contract defined at
 `codecraftai-sysman-common/specs/contracts/command-execution/contract.md` for Ubuntu
 using `subprocess.run` (wrapped inside `UbuntuLocalCommandRunner`) for local execution
-and `paramiko` (wrapped inside `UbuntuSSHCommandRunner`, which lives in
-`codecraftai-protocol-ssh`) for remote execution.  The coordinator instantiates the
+and codecraftai-interop's `SshAgent` (wrapped inside `UbuntuSshCommandRunner`, which lives
+in `ccai.sysman.linux.ubuntu.runners.ssh`) for remote execution.  The coordinator instantiates the
 executor with a runner and a config, then calls `run`, `run_sequence`, or `run_script`
 to dispatch work.
 
@@ -25,7 +25,7 @@ Ubuntu is delegated to the runner; `UbuntuLocalCommandRunner` prepends `sudo -n`
 `-E` when an explicit env is supplied) when `elevated=True`.
 
 The feature works identically whether commands execute locally (via
-`UbuntuLocalCommandRunner`) or remotely over SSH (via `UbuntuSSHCommandRunner`).  The
+`UbuntuLocalCommandRunner`) or remotely over SSH (via `UbuntuSshCommandRunner`).  The
 executor has no knowledge of transport — it only speaks `ICommandRunner`.
 
 **See Also:** [Command Runner Architecture](../command-runner-architecture/design.md) for
@@ -61,8 +61,8 @@ details on local/SSH execution, reliability tracking, and aspect configuration.
           ┌──────────────┴──────────────┐
           ▼                             ▼
 ┌──────────────────────────┐  ┌──────────────────────────┐
-│ UbuntuLocalCommandRunner │  │ UbuntuSSHCommandRunner   │
-│ - subprocess.run()       │  │ - paramiko connection    │
+│ UbuntuLocalCommandRunner │  │ UbuntuSshCommandRunner   │
+│ - subprocess.run()       │  │ - SshAgent (interop)     │
 │ - sudo -n [-E] prepend   │  │ - reliability metrics    │
 │ - local execution        │  │ - connection retry       │
 └──────────────────────────┘  └──────────────────────────┘
@@ -210,15 +210,38 @@ through `run_script`, which explicitly writes the script and invokes `/bin/bash`
 as `stdout_bytes`; `stream_output=True` switches to `Popen` with reader threads that hand
 chunks to `on_output` / `on_error` while the command runs (Linux, macOS and Windows alike).
 Records and error messages show argv through `redact_argv`; `RunResult.command` keeps the
-`SecretArg` elements, whose repr is masked. The SSH runner skeleton declares nothing.
+`SecretArg` elements, whose repr is masked.
+
+`UbuntuSshCommandRunner` (W12 P3) declares `private_stdin`, `binary_stdin` and
+`secret_args` (`ccai.sysman.common.sshrunnersupport.SSH_RUNNER_CAPABILITIES`), not
+`streaming_output`: `SshAgent.run_cmd` returns the output when the command has finished, so
+`on_output` / `on_error` get the whole output once, at the end. `capture_bytes=True` gives
+the raw stdout as `stdout_bytes`.
 
 ### SSH Execution
 
-| Situation | Behaviour of `UbuntuSSHCommandRunner` |
+`UbuntuSshCommandRunner` adapts codecraftai-interop's `SshAgent` (interop >= 1.9.0, either
+backend, `"paramiko"` or `"native"`). The command line comes from
+`ccai.sysman.common.sshposixcommand`.
+
+| Situation | Behaviour of `UbuntuSshCommandRunner` |
 |---|---|
-| Any invocation | Joined argv with `shlex.quote` applied per arg, sent over the existing paramiko channel |
-| `elevated=True` | Prepended with `sudo -n ` (and `-E ` when env present) before joining |
+| Any invocation | Joined argv with `shlex.quote` applied per arg, run by `SshAgent.run_cmd` on an exec channel |
+| `env` given | Names exported before the command; a name that is not a shell variable name raises `SemanticError` |
+| `elevated=True` | Prefixed with `sudo -n` (`<sudo_path>`), plus `--preserve-env=<names>` when env is given (sudo-rs, Ubuntu's sudo since 25.10, ignores `-E`) |
+| `stdin` (`str`) | Written to the exec channel, never on the command line |
+| `stdin` (`bytes`) | Sent on the channel as base64 text, decoded on the target (`base64 -d \| <command>`) |
+| No `stdin` | The command reads `< /dev/null`, so it never waits on the open channel |
+| `SecretArg` element | Value sent on the channel; the command line (which `SshAgent` logs) holds only a shell variable reference |
+| Transport failure | Result with `exit_code=-1` (`timed_out=True` for a timeout); metrics `last_error_type` from `classify_ssh_error` |
 | `run_script` | Temp file is created on the remote host via the SSH file operator; executor supplies the local path, runner takes care of the upload + cleanup |
+
+Configuration (`UbuntuSshRunnerConfig`): `agent` or `host` + `username` (or `credential`),
+`port`, `password`, `key_filename`, `credential_identifier`, `aspects`, `backend`,
+`known_hosts_path`, `verify_host_keys` (default True; False is an explicit opt-out),
+`sudo_path`, `default_timeout`, `dry_run`. The agent is built on the first non-dry-run
+`run` (construction never connects); a missing `host` / `username` raises
+`ConfigurationError` then.
 
 ---
 

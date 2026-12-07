@@ -6,10 +6,9 @@
     - :class:`UbuntuLocalCommandRunner` -- subprocess-backed local
       runner that satisfies
       :class:`ccai.interfaces.icommandrunner.ICommandRunner`.
-    - :class:`UbuntuSshCommandRunner` -- skeleton SSH runner that
-      preserves the public surface of the local runner so that a
-      future patch can plug in the transport without affecting
-      callers.
+    - :class:`UbuntuSshCommandRunner` -- SSH runner with the public
+      surface of the local runner, backed by codecraftai-interop's
+      ``SshAgent`` (either interop SSH backend).
     - :class:`UbuntuRunResult` -- the runner result dataclass.
     - The aspect classes for retry, timeout, and persistence.
 """
